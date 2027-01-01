@@ -2272,8 +2272,25 @@ pub(crate) struct HostTokens(pub Arc<HostTokenFn>);
 
 /// A host's token callback: the reason in, the token (or none: signed out)
 /// out, or an error (the fetch failed: the session stays, and asks again).
-pub(crate) type HostTokenFn =
-    dyn Fn(&str) -> std::result::Result<Option<String>, String> + Send + Sync;
+type HostTokenAnswer = std::result::Result<Option<String>, String>;
+pub(crate) type HostTokenFn = dyn Fn(&str) -> HostTokenAnswer + Send + Sync;
+
+thread_local! {
+    /// Only the host callback's thread has its sender. A dropped receiver
+    /// means Jazz has stopped waiting for this specific callback.
+    static HOST_TOKEN_REPLY: RefCell<Option<tokio::sync::oneshot::Sender<HostTokenAnswer>>> =
+        const { RefCell::new(None) };
+}
+
+pub(crate) fn host_token_request_cancelled() -> bool {
+    HOST_TOKEN_REPLY
+        .try_with(|reply| {
+            reply
+                .try_borrow()
+                .is_ok_and(|reply| reply.as_ref().is_some_and(|sender| sender.is_closed()))
+        })
+        .unwrap_or(false)
+}
 
 impl jazz_app_support::TokenProvider for HostTokens {
     fn token(&self, reason: jazz_app_support::TokenReason) -> jazz_app_support::TokenFuture {
@@ -2286,11 +2303,14 @@ impl jazz_app_support::TokenProvider for HostTokens {
         let spawned = std::thread::Builder::new()
             .name("jazz-token".into())
             .spawn(move || {
+                HOST_TOKEN_REPLY.set(Some(sender));
                 // A panicking callback is a failed fetch, not a sign-out.
                 let token =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(&reason)))
                         .unwrap_or_else(|_| Err("the token provider panicked".into()));
-                let _ = sender.send(token);
+                if let Some(sender) = HOST_TOKEN_REPLY.take() {
+                    let _ = sender.send(token);
+                }
             });
         Box::pin(async move {
             spawned.map_err(|error| {
@@ -2303,6 +2323,54 @@ impl jazz_app_support::TokenProvider for HostTokens {
                     jazz_app_support::Error::Server(format!("the token provider failed: {reason}"))
                 })
         })
+    }
+}
+
+#[cfg(test)]
+mod host_token_tests {
+    use super::*;
+    use jazz_app_support::{TokenProvider, TokenReason};
+    use std::time::Duration;
+
+    /// Tests the host thread directly to pause Alice's callback before it
+    /// checks cancellation. Bob's later callback still has a waiter.
+    ///
+    /// Alice enters callback ──► Jazz drops the request ──► Alice checks
+    ///                                   └── Bob requests and gets a token
+    #[test]
+    fn host_cancellation_belongs_to_the_callback_even_after_another_request() {
+        let limit = Duration::from_secs(5);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let resume_rx = Mutex::new(resume_rx);
+        let host = HostTokens(Arc::new(move |reason| {
+            if reason == "refresh" {
+                entered_tx.send(()).unwrap();
+                resume_rx.lock().unwrap().recv_timeout(limit).unwrap();
+                observed_tx
+                    .send(crate::c_abi::jazz_token_request_cancelled())
+                    .unwrap();
+                return Ok(None);
+            }
+            assert_eq!(crate::c_abi::jazz_token_request_cancelled(), 0);
+            HOST_TOKEN_REPLY.with_borrow_mut(|_| {
+                assert_eq!(crate::c_abi::jazz_token_request_cancelled(), 0);
+            });
+            Ok(Some("bob".to_owned()))
+        }));
+        let alice = host.token(TokenReason::Refresh);
+        entered_rx.recv_timeout(limit).unwrap();
+        drop(alice);
+        assert_eq!(
+            block_on(host.token(TokenReason::Connect))
+                .unwrap()
+                .as_deref(),
+            Some("bob")
+        );
+        resume_tx.send(()).unwrap();
+        assert_eq!(observed_rx.recv_timeout(limit).unwrap(), 1);
+        assert_eq!(crate::c_abi::jazz_token_request_cancelled(), 0);
     }
 }
 
