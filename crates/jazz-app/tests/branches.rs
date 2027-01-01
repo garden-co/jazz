@@ -745,3 +745,49 @@ async fn a_serializable_branch_upsert_conflicts_when_its_row_changed_on_the_base
     );
     jazz.shutdown().await.unwrap();
 }
+
+/// A list of every branch can hold a row twice, and both copies have one
+/// key. Alice's list, kept by her deltas, has just the two copies of her
+/// document, and stays what a fresh read gives: as each changes, as the
+/// draft's is deleted, and as the last one changes. Its limit makes the
+/// engine send such a list whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_only_a_row_s_two_copies_keeps_no_stale_one() {
+    let jazz = bindings::open(Config::new(AppId::random())).await.unwrap();
+    let main = jazz.on_branch("main");
+    let draft = jazz.on_branch(Branch::from("draft").over("main"));
+    let to = |title: &str| DocumentUpdate {
+        title: Some(title.into()),
+        ..Default::default()
+    };
+    let doc = main.insert(NewDocument::new("main", "b")).await.unwrap().id;
+    draft.update(doc, to("c")).await.unwrap();
+
+    let query = by_title().limit(10);
+    let mut changes = jazz.subscribe(query.clone()).await.unwrap();
+    let mut rows = Rows::default();
+    rows.apply(changes.next().await.unwrap().unwrap());
+    assert_eq!(titles(rows.as_slice()), [("main", "b"), ("draft", "c")]);
+
+    for step in 0..4 {
+        match step {
+            0 => draft.update(doc, to("a")).await.unwrap(),
+            1 => main.update(doc, to("b2")).await.unwrap(),
+            2 => draft.delete::<Document>(doc).await.unwrap(),
+            _ => main.update(doc, to("z")).await.unwrap(),
+        };
+        let fresh = jazz.all(query.clone()).await.unwrap();
+        let caught_up = tokio::time::timeout(Duration::from_secs(5), async {
+            while rows.as_slice() != fresh {
+                rows.apply(changes.next().await.unwrap().unwrap());
+            }
+        });
+        assert!(
+            caught_up.await.is_ok(),
+            "step {step}: the list has {:?}, a fresh read {:?}",
+            titles(rows.as_slice()),
+            titles(&fresh)
+        );
+    }
+    jazz.shutdown().await.unwrap();
+}

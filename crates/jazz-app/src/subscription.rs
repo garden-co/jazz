@@ -132,9 +132,12 @@ impl<T: Row> Rows<T> {
         if held.len() <= 1 {
             // Compares keys instead of hashing each one.
             for (key, slot) in held {
-                if let Some(at) = self.keys.iter().position(|kept| kept == key) {
-                    self.keys.remove(at);
-                    *slot = Some(self.rows.remove(at));
+                // Every match: a row on two branches has two entries.
+                let mut from = 0;
+                while let Some(at) = self.keys[from..].iter().position(|kept| kept == key) {
+                    from += at;
+                    self.keys.remove(from);
+                    *slot = Some(self.rows.remove(from));
                 }
             }
             return;
