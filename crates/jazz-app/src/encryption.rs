@@ -610,11 +610,39 @@ impl Encryption {
     /// `recoveryCreate` answers `{ "phrase": ... }`, the recovery secret
     /// itself: take the string out of the answer (`Value::take`) into a
     /// zeroizing buffer, and keep no other copy.
+    ///
+    /// A control ([`Jazz::controlled`]) ends only the wait: an operation
+    /// that had started goes on, and may still take effect.
     pub async fn call(&self, op: &str, args: Value) -> Result<Value> {
-        with_runtime!(self, (op, args), {
-            let op = op.to_owned();
-            move |_| plan::call(op, args)
-        })
+        let call = async {
+            with_runtime!(self, (op, args), {
+                let op = op.to_owned();
+                let control = self.jazz.control.clone();
+                move |_| async move {
+                    if let Some(reason) =
+                        control.as_ref().and_then(crate::CallControl::interruption)
+                    {
+                        return Err(Error::Interrupted { reason });
+                    }
+                    // It waits on the runtime's own client, whose waits the
+                    // control doesn't end: dropped halfway, an operation
+                    // could leave what it committed unfinished.
+                    plan::call(op, args).await
+                }
+            })
+        };
+        let Some(control) = &self.jazz.control else {
+            return call.await;
+        };
+        let mut ended = control.signal();
+        tokio::select! {
+            biased;
+            answer = call => answer,
+            _ = ended.wait_for(|ended| *ended) => {
+                let reason = control.interruption().expect("the control ended");
+                Err(Error::Interrupted { reason })
+            }
+        }
     }
 
     /// Verifies the account, enrols this device or founds the account's

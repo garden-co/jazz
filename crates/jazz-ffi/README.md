@@ -505,7 +505,7 @@ An answer is ok with its JSON, or not ok with `conflict` (the document's revisio
 (the scope is not of that incarnation) or a message.
 
 Use `encryption_call(op, args_json)` for the runtime operations below. In C, pass `"encryptionCall"` to
-`jazz_call` with `{"op", "args"?}`.
+`jazz_call` with `{"op", "args"?, "call"?}`.
 
 | Operations                                                                                | Purpose                                                                                                                                                                     |
 | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -521,6 +521,24 @@ Use `encryption_call(op, args_json)` for the runtime operations below. In C, pas
 | `prepareSpace`, `retryWithCurrentKey`                                                     | Prepare a space for a write or retry the write with the current key.                                                                                                        |
 | `retryWrite`                                                                              | Wait for the refused write’s space. Returns `"retry"`, `"last"` (one attempt with the current key), or `"stop"`.                                                            |
 | `mergeResolutionMetrics`                                                                  | How saving merged values of encrypted text columns is going on this device: `unresolved`, `oldestUnresolvedMs` (or `null`), `inFlight`, and saved merges by trigger.        |
+
+In C, pass the ID from `callBegin` as `call` to limit or cancel the wait. An interrupted call
+fails with kind `"interrupted"`, reason `"timeout"` or `"cancelled"`, and `queued: false`. One
+interrupted before it started does nothing. After that only the wait ends: the operation goes
+on in the background until it finishes, so look at the result before you repeat it.
+
+| Operation          | What still happens after an interruption                                                           |
+| ------------------ | -------------------------------------------------------------------------------------------------- |
+| `keysDeliver`      | The delivery pass goes on and can deliver keys.                                                    |
+| `keysRotate`       | The rotation goes on: it can commit the new key and deliver it.                                    |
+| `remove`           | The removal goes on and can commit.                                                                |
+| `recoveryRegister` | The registration goes on: the phrase can become valid for recovery.                                |
+| `resetAccount`     | The reset goes on and can take effect.                                                             |
+| `waitUntilReady`   | Account startup goes on, as it does without a caller.                                              |
+| Any other          | It goes on too. A waiting `challenge`, `answer`, `approve` or `completeRemovals` can still commit. |
+
+Most operations run one at a time, so a later one can wait for an interrupted one. Closing waits
+up to 30 s for an operation still running, then drops it.
 
 `keysRotate` returns `{"delivered": number}` with the number of deliveries in the
 transaction that commits the new key, up to 100. The runtime delivers the key to the

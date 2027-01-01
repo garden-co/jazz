@@ -1006,6 +1006,149 @@ fn c_call(handle: CHandle, method: &std::ffi::CStr, args: Value) -> Result<Value
     }
 }
 
+/// While the server is out of Alice's reach, a limit and a cancel each end her
+/// host's wait for a key delivery pass, with the error every other cut-short
+/// call gets.
+///
+/// ```text
+/// alice ──keysDeliver──► waits for the server
+///        limit / cancel ──► interrupted
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_limit_and_a_cancel_end_the_wait_for_key_delivery() {
+    let app = start().await;
+    app.relay.set_unreachable(true);
+    let config = std::ffi::CString::new(app.config()).unwrap();
+    let store = Arc::new(HostStore::default());
+    let (alice, results) = tokio::task::spawn_blocking({
+        let store = Arc::clone(&store);
+        move || {
+            let mut err = std::ptr::null_mut();
+            // SAFETY: valid strings, a store that outlives the handle and a
+            // writable error slot.
+            let alice = CHandle(unsafe {
+                jazz_ffi::c_abi::jazz_open_encrypted(
+                    config.as_ptr(),
+                    None,
+                    std::ptr::null_mut(),
+                    Some(c_store),
+                    Arc::as_ptr(&store) as *mut std::ffi::c_void,
+                    &mut err,
+                )
+            });
+            assert!(!alice.0.is_null());
+            let results = [
+                (json!({ "timeoutMs": 100 }), "timeout"),
+                (json!({}), "cancelled"),
+            ]
+            .map(|(control, reason)| {
+                let call = c_call(alice, c"callBegin", control).unwrap()["call"].clone();
+                let args = json!({ "op": "keysDeliver", "call": call });
+                let (send, answer) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = send.send(c_call(alice, c"encryptionCall", args));
+                });
+                if reason == "cancelled" {
+                    // The wait is on the client's thread before the cancel.
+                    std::thread::sleep(Duration::from_millis(300));
+                    c_call(alice, c"cancel", json!({ "call": call })).unwrap();
+                }
+                let answer = answer.recv_timeout(Duration::from_secs(5));
+                c_call(alice, c"callEnd", json!({ "call": call })).unwrap();
+                (reason, answer)
+            });
+            (alice, results)
+        }
+    })
+    .await
+    .unwrap();
+    // The passes those calls asked for go on, and closing waits for them:
+    // back in reach, they end.
+    app.relay.set_unreachable(false);
+    tokio::task::spawn_blocking(move || {
+        c_call(alice, c"close", json!({})).unwrap();
+        for (reason, answer) in results {
+            let error = answer
+                .unwrap_or_else(|_| panic!("keysDeliver outlasted its {reason}"))
+                .unwrap_err();
+            assert_eq!(error["kind"], "interrupted", "{error}");
+            assert_eq!(error["reason"], reason, "{error}");
+            assert_eq!(error["queued"], false, "{error}");
+        }
+        // SAFETY: every call on the handle has answered.
+        unsafe { jazz_ffi::c_abi::jazz_close(alice.0) };
+    })
+    .await
+    .unwrap();
+    drop(store);
+    app.stop().await;
+}
+
+/// A limit ends only Alice's wait, not what she asked for: the recovery
+/// phrase she registers while the server is out of reach is registered once
+/// it is back, though her host was told the call was interrupted.
+///
+/// ```text
+/// alice ──recoveryRegister (300 ms)──✗ server out of reach ──► interrupted
+/// server back ──► alice's list shows the phrase's root
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_recovery_registration_finishes_in_the_background() {
+    let app = start().await;
+    let config = app.config();
+    let alice = tokio::task::spawn_blocking(move || {
+        let alice =
+            JazzHandle::open_with_store(config, Arc::new(HostStore::default()), None).unwrap();
+        assert_eq!(wait_until_ready(&alice, 30_000).unwrap(), "active");
+        alice
+    })
+    .await
+    .unwrap();
+    app.relay.set_unreachable(true);
+    let (before, answer) = tokio::task::spawn_blocking({
+        let alice = alice.clone();
+        move || {
+            let phrase = alice
+                .encryption_call("recoveryCreate".into(), "{}".into())
+                .unwrap();
+            let before = recovery_roots(&alice);
+            let limited = alice.controlled(jazz_ffi::CallControl::new(Some(300)));
+            let (send, answer) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = send.send(limited.encryption_call("recoveryRegister".into(), phrase));
+            });
+            (before, answer.recv_timeout(Duration::from_secs(5)))
+        }
+    })
+    .await
+    .unwrap();
+    app.relay.set_unreachable(false);
+    tokio::task::spawn_blocking(move || {
+        let answer = answer.expect("recoveryRegister outlasted its limit");
+        assert!(
+            matches!(
+                &answer,
+                Err(JazzError::Interrupted { interruption, queued: false, .. })
+                    if interruption == "timeout"
+            ),
+            "{answer:?}"
+        );
+        // Its turn comes after the registration's: it reads what that wrote.
+        alice.encryption_call("ready".into(), "{}".into()).unwrap();
+        assert_eq!(recovery_roots(&alice), before + 1);
+        alice.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
+    app.stop().await;
+}
+
+/// How many recovery roots the account shows `handle`'s device.
+fn recovery_roots(handle: &JazzHandle) -> usize {
+    let roots = handle.encryption_call("recoveryList".into(), "{}".into());
+    parse(&roots.unwrap()).as_array().unwrap().len()
+}
+
 /// A device opened over a [`ClosingStore`] (not armed yet), ready, with a
 /// space to prepare.
 fn closing_device(config: String) -> (CHandle, Arc<ClosingStore>, Value) {

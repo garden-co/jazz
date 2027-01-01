@@ -305,8 +305,10 @@ typedef int (*JazzStoreCallback)(void *ctx, const char *request, char **payload)
  * "environment": the deployment's, default "dev"). store_cb and store_ctx
  * (and the token callback) stay valid, from any thread, until jazz_close
  * returns. The encryption calls go through jazz_call method
- * "encryptionCall" with {"op", "args"?} (see the README). An app that declares encryption
- * opened without a store (jazz_open) is refused.
+ * "encryptionCall" with {"op", "args"?, "call"?} (see the README: an
+ * operation cut short by its control goes on in the background, "queued"
+ * false). An app that declares encryption opened without a store
+ * (jazz_open) is refused.
  */
 JazzHandle *jazz_open_encrypted(const char *config_json, JazzTokenCallback token_cb,
                                 void *token_ctx, JazzStoreCallback store_cb, void *store_ctx,
