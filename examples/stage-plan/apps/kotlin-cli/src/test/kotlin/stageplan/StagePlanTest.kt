@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import tools.jazz.history
 import tools.jazz.include
+import tools.jazz.union
 import jazzapp.Tasks
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -274,6 +275,71 @@ class StagePlanTest {
             kotlinx.coroutines.withTimeout(30_000) { while (states.receive() != tools.jazz.SessionState.SignedOut) Unit }
             watching.cancel()
             kotlin.test.assertFailsWith<tools.jazz.JazzException.Closed> { alice.all(jazzapp.Shows.query()) }
+        }
+    }
+
+    /** Only the newest version: as one arrives, the delta says which one left. */
+    @Test
+    fun a_history_s_deltas_say_which_version_left(): Unit = runBlocking {
+        open("user-10").use { jazz ->
+            val task = addTask(jazz, showNamed(jazz, "Keys"), "Line check")
+            jazz.waitForSync()
+            val newest = Tasks.where(Tasks.id eq task.id).orderBy(tools.jazz.JazzColumns.acceptedAt.desc()).limit(1).history()
+            val deltas = kotlinx.coroutines.channels.Channel<tools.jazz.Delta<tools.jazz.HistoryRow<jazzapp.Task>>>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+            val subscribed = launch { jazz.subscribe(newest).collect { deltas.send(it) } }
+            kotlinx.coroutines.withTimeout(30_000) {
+                var delta = deltas.receive()
+                while (delta.added.isEmpty()) delta = deltas.receive()
+                val first = delta.addedKeys.single()
+                jazz.update(Tasks, task.id, tier = tools.jazz.WriteTier.Global) { status(TaskStatus.Doing) }
+                // The new version arriving and the old one leaving, in one delta or two.
+                val arrived = ArrayList<Pair<TaskStatus, String>>()
+                val left = ArrayList<Pair<String, String>>()
+                while (arrived.isEmpty() || left.isEmpty()) {
+                    delta = deltas.receive()
+                    delta.added.zip(delta.addedKeys).forEach { (version, key) -> arrived += version.row.status to key }
+                    left += delta.removed.zip(delta.removedKeys)
+                }
+                val (status, second) = arrived.single()
+                assertEquals(TaskStatus.Doing, status)
+                assertEquals(task.id to first, left.single())
+                kotlin.test.assertNotEquals(first, second)
+                kotlin.test.assertNotEquals(task.id, first)
+                kotlin.test.assertNotEquals(task.id, second)
+            }
+            subscribed.cancel()
+        }
+    }
+
+    /** A row two arms of a union match is two results: each is updated and removed by its own key. */
+    @Test
+    fun a_union_s_deltas_say_which_arm_s_result_changed(): Unit = runBlocking {
+        open("user-11").use { jazz ->
+            val show = showNamed(jazz, "Arms")
+            val tasks = listOf(addTask(jazz, show, "Rig"), addTask(jazz, show, "Pack"))
+            val both = Tasks.where(Tasks.showId eq show.id).union(Tasks.where(Tasks.id inList tasks.map { it.id }))
+            val deltas = kotlinx.coroutines.channels.Channel<tools.jazz.Delta<jazzapp.Task>>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+            val subscribed = launch { jazz.subscribe(both).collect { deltas.send(it) } }
+            // The results by key, and the row each is of.
+            val held = HashMap<String, String>()
+            val updated = HashMap<String, String>()
+            suspend fun receive() {
+                val delta = deltas.receive()
+                delta.removedKeys.zip(delta.removed).forEach { (key, id) -> assertEquals(id, held.remove(key), "$delta") }
+                delta.addedKeys.zip(delta.added).forEach { (key, row) -> held[key] = row.id }
+                delta.updatedKeys.zip(delta.updated).forEach { (key, row) -> assertEquals(row.id, held[key]); updated[key] = row.title }
+            }
+            kotlinx.coroutines.withTimeout(30_000) {
+                while (held.size < 4) receive()
+                assertEquals(tasks.flatMap { listOf(it.id, it.id) }.sorted(), held.values.sorted())
+                // Both rows in one transaction: several updates, then several removals.
+                jazz.transaction { tx -> for (task in tasks) tx.update(Tasks, task.id) { title(task.title + "!") } }
+                while (updated.size < 4) receive()
+                assertEquals(held.mapValues { (_, id) -> tasks.single { it.id == id }.title + "!" }, updated)
+                jazz.transaction { tx -> for (task in tasks) tx.delete(Tasks, task.id) }
+                while (held.isNotEmpty()) receive()
+            }
+            subscribed.cancel()
         }
     }
 

@@ -67,6 +67,15 @@ public data class AsOfRow<Row>(val row: Row?, val asOf: Long)
 /**
  * What changed in a subscription's result. The first delta is a [reset]
  * with the whole result in [added].
+ *
+ * In a [history] or a [union] one row can be several results with the same
+ * id: [addedKeys], [updatedKeys] and [removedKeys] tell them apart, so apply
+ * updates and removals by key. An older `jazz-ffi` gives no keys: they are
+ * then the rows' ids, which don't tell such results apart.
+ *
+ * Only a delta from Jazz has keys. One you build or [copy] has none:
+ * [addedKeys] and [updatedKeys] are empty, and [removedKeys] is [removed].
+ * Keys don't count when deltas are compared.
  */
 public data class Delta<Row>(
     val added: List<Row>,
@@ -74,7 +83,19 @@ public data class Delta<Row>(
     val removed: List<String>,
     val reset: Boolean,
     val coalesced: Boolean,
-)
+) {
+    /** The results' keys, parallel to [added]. */
+    public var addedKeys: List<String> = emptyList()
+        internal set
+
+    /** The results' keys, parallel to [updated]. */
+    public var updatedKeys: List<String> = emptyList()
+        internal set
+
+    /** The results' keys, parallel to [removed]. */
+    public var removedKeys: List<String> = removed
+        internal set
+}
 
 /**
  * An open app. Every call may be made from any coroutine; [close] when done.
@@ -585,7 +606,8 @@ public class Jazz internal constructor(
      * The deltas of [query]'s result as it changes, starting with a reset
      * holding the full result. Collecting subscribes; cancelling the
      * collection unsubscribes. Deltas carry no positions: use [watch] for
-     * the ordered result.
+     * the ordered result. In a [history] or a [union], tell results apart by
+     * the delta's keys.
      */
     public fun <Row : Any> subscribe(query: Query<Row>, tier: ReadTier? = null): Flow<Delta<Row>> = raw(query, tier).map { d ->
         Delta(
@@ -594,7 +616,11 @@ public class Jazz internal constructor(
             removed = d.removed,
             reset = d.reset,
             coalesced = d.coalesced,
-        )
+        ).apply {
+            addedKeys = d.added.map(::resultKey)
+            updatedKeys = d.updated.map(::resultKey)
+            removedKeys = d.removedKeys ?: d.removed
+        }
     }
 
     /**
