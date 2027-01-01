@@ -104,4 +104,20 @@ describe("recovery of an account the app signs in", () => {
       code: "device-account",
     });
   });
+
+  // The native runtime refuses the same calls with the same code.
+  it("refuses a phrase for a device account, and none of it reaches the runtime", async () => {
+    const { encryption, calls } = handle({
+      accountSecret: () => formatSecret(new Uint8Array(32).fill(1)),
+    });
+    const phrase = `${"abandon ".repeat(23)}art`;
+    const refused = expect.objectContaining({
+      code: "device-account",
+      message: expect.not.stringContaining("abandon"),
+    });
+    expect(() => encryption.recovery.create()).toThrow(refused);
+    await expect(encryption.recovery.register(phrase)).rejects.toEqual(refused);
+    await expect(encryption.recovery.restore(phrase)).rejects.toEqual(refused);
+    expect(calls).toEqual([]);
+  });
 });

@@ -1262,6 +1262,21 @@ impl Encryption {
         Ok((status, restored))
     }
 
+    /// Refuses the calls that make, register or use a separate recovery
+    /// secret on a device account, whose recovery is its account secret,
+    /// with the TypeScript client's code. The automatic recovery with the
+    /// account secret never asks this.
+    fn refuse_for_device_account(&self) -> Result<(), String> {
+        if self.client.device_account.borrow().is_some() {
+            return Err(
+                "device-account: A device account's recovery is its account secret: \
+                 restore the account and encryption follows."
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
     /// Runs the recoveries handed to the loop, once it holds a verified
     /// status, each on the status as it stands when it runs. `awaiting` is
     /// the read of the verification that just ran, if any: the first may run
@@ -1537,6 +1552,7 @@ impl Encryption {
             // The bytes and the phrase are zeroized here; the answer's one
             // copy belongs to the caller (see `Encryption::call`).
             "recoveryCreate" => {
+                self.refuse_for_device_account()?;
                 let mut bytes = jazz_e2ee::Zeroizing::new([0u8; 32]);
                 jazz_e2ee::RandomSource::fill(&mut OsRandom, &mut *bytes)
                     .map_err(|error| error.to_string())?;
@@ -1564,6 +1580,7 @@ impl Encryption {
                 }
             }
             "recoveryRegister" => {
+                self.refuse_for_device_account()?;
                 let secret = recovery_secret(args, phrase, secret)?;
                 client
                     .register_recovery(db, &secret)
@@ -1572,6 +1589,7 @@ impl Encryption {
                 Value::Null
             }
             "recoveryRestore" => {
+                self.refuse_for_device_account()?;
                 let secret = recovery_secret(args, phrase, secret)?;
                 let status = client.recover_device(db, &secret).await.map_err(describe)?;
                 self.set_status(status);

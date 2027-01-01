@@ -1586,6 +1586,64 @@ async fn retiring_the_device_account_root_is_refused() {
     app.stop().await;
 }
 
+/// Contract: a device account's only recovery secret is its account secret,
+/// so the calls that make, register or use another one are refused with
+/// `device-account`, as in TypeScript: no phrase is handed out that would
+/// recover nothing, no root is added, and the error quotes no secret.
+///
+/// ```text
+/// lena's laptop (key K) ──recoveryCreate/Register/Restore──✗ device-account
+/// lena's phone  (key K, new store) ──ready──► active
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_account_refuses_a_separate_recovery_key() {
+    let app = App::start().await;
+    let key = DeviceKey::generate().unwrap();
+    let laptop = app.device_of(key.clone()).await;
+    let encryption = laptop.encryption();
+    assert_eq!(ready(&laptop).await, "active");
+
+    let phrase = format!("{}art", "abandon ".repeat(23));
+    for (op, args) in [
+        ("recoveryCreate", json!({})),
+        ("recoveryRegister", json!({ "phrase": phrase })),
+        ("recoveryRegister", json!({ "secret": "42".repeat(32) })),
+        ("recoveryRestore", json!({ "phrase": phrase })),
+        ("recoveryRestore", json!({ "phrase": "abandon ability" })),
+    ] {
+        match encryption.call(op, args).await {
+            Err(Error::Encryption { code, message }) => {
+                assert_eq!(code, "device-account", "{op}: {message}");
+                assert!(!message.contains("abandon") && !message.contains("4242"));
+            }
+            Ok(_) => panic!("{op} was accepted on a device account"),
+            other => panic!("{op}: {other:?}"),
+        }
+    }
+
+    // Reverify until the root registered at startup is visible: it is the
+    // only one.
+    let roots = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            encryption.call("ready", json!({})).await.unwrap();
+            let roots = encryption.call("recoveryList", json!({})).await.unwrap();
+            if !roots.as_array().unwrap().is_empty() {
+                break roots;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the root was registered");
+    assert_eq!(roots.as_array().unwrap().len(), 1, "{roots}");
+
+    let phone = app.device_of(key).await;
+    assert_eq!(ready(&phone).await, "active");
+    phone.shutdown().await.unwrap();
+    laptop.shutdown().await.unwrap();
+    app.stop().await;
+}
+
 /// Alice's phone re-enrols on reopening when a private-store save marks its
 /// recovery nonce spent but the save acknowledgment is lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
