@@ -150,7 +150,9 @@ has the full list and the reasons.
   edits and branch writes fail with `key-pending` at once. Call `ready` or `keysDeliver`, then
   write again.
 - A read leaves out the rows this device can't decrypt, as in TypeScript, but the result doesn't
-  list them: there's no `unreadableRows` yet. They show up as `unreadable` reports in
-  `encryption.reports()` (`take_reports()` in Rust).
+  list them: there's no `unreadableRows` yet. While the device's status is `active`, they show up
+  as `unreadable` reports in `encryption.reports()` (`take_reports()` in Rust). Before that, such as
+  on a device still waiting for approval, the rows are left out without a report. So check the
+  status with `encryption.state()` before you show an empty list.
 - The session APIs don't take a private store, so open an encrypted app with a client. In Rust,
   use `Jazz::open`. `JazzSession::open` returns `Error::EncryptedSessionUnsupported`.
