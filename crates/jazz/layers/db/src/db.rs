@@ -703,7 +703,7 @@ pub struct SubscriptionStream<
     refused: Option<Rc<sync::ReadSignal>>,
     /// The remote attachment to release on drop.
     remote: Option<(
-        Rc<Store<Driver>>,
+        SubscriptionStore<Driver>,
         Query,
         BTreeMap<String, Value>,
         bool,
@@ -712,10 +712,22 @@ pub struct SubscriptionStream<
     )>,
 }
 
+enum SubscriptionStore<Driver: SqlConnection + Send> {
+    Owned(Rc<Store<Driver>>),
+    Weak(Weak<Store<Driver>>),
+}
+
 impl<Driver: SqlConnection + Send> Drop for SubscriptionStream<Driver> {
     fn drop(&mut self) {
         self.dropped.set(self.dropped.get() + 1);
-        if let Some((inner, query, binding, include_deleted, view, reach)) = self.remote.take() {
+        if let Some((store, query, binding, include_deleted, view, reach)) = self.remote.take() {
+            let inner = match store {
+                SubscriptionStore::Owned(inner) => inner,
+                SubscriptionStore::Weak(inner) => {
+                    let Some(inner) = inner.upgrade() else { return };
+                    inner
+                }
+            };
             inner.release_read(sync::ReadCleanup::Subscription {
                 query: Box::new(query),
                 binding,
@@ -728,6 +740,20 @@ impl<Driver: SqlConnection + Send> Drop for SubscriptionStream<Driver> {
 }
 
 impl<Driver: SqlConnection + Send> SubscriptionStream<Driver> {
+    /// For internal subscriptions retained by the store's hooks. Let the
+    /// store drop independently, and detach the remote read if it still lives.
+    /// Once the store is gone, the stream queues no new events and emits no
+    /// [`SubscriptionEvent::Closed`] for its loss.
+    #[doc(hidden)]
+    pub fn with_weak_store(mut self) -> Self {
+        if let Some((store, ..)) = &mut self.remote
+            && let SubscriptionStore::Owned(inner) = store
+        {
+            *store = SubscriptionStore::Weak(Rc::downgrade(inner));
+        }
+        self
+    }
+
     pub fn try_next_event(&mut self) -> Option<SubscriptionEvent> {
         let refused = self.refused.as_ref().and_then(|signal| {
             signal
@@ -4560,7 +4586,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             refused: remote.clone(),
             remote: remote.zip(reach).map(|(_, reach)| {
                 (
-                    self.inner.clone(),
+                    SubscriptionStore::Owned(self.inner.clone()),
                     prepared.query.clone(),
                     prepared.binding.clone(),
                     include_deleted,

@@ -27864,6 +27864,62 @@ mod tests {
         assert!(!live.signal.confirmed_globally());
     }
 
+    /// Dropping Alice's weak subscription while her database is open ends
+    /// the authority's live read. Observe the upstream frames to check
+    /// that it was the same read that was unsubscribed.
+    #[test]
+    fn dropping_a_weak_subscription_unsubscribes_while_the_store_lives() {
+        use crate::db::{Db, DbConfig, DbIdentity};
+        use crate::ids::{AuthorSubject, NodeUuid};
+        use crate::options::block_on;
+        use crate::query::Query;
+        use crate::schema::JazzSchema;
+        use jazz_model::model::public_schema::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+
+        block_on(async {
+            let schema = SchemaBuilder::new()
+                .table(TableSchemaBuilder::new("notes").column("title", ColumnType::Text))
+                .build();
+            let alice = Db::open(DbConfig::new(
+                JazzSchema::new(&schema).unwrap(),
+                DbIdentity {
+                    node: NodeUuid::from_bytes([1; 16]),
+                    author: AuthorSubject::SYSTEM,
+                },
+            ))
+            .await
+            .unwrap();
+            let (client, mut authority) = super::duplex();
+            let _upstream = alice.connect_upstream(client).await;
+            let query = alice.prepare_query(&Query::from("notes")).unwrap();
+            let stream = alice
+                .subscribe(&query, Default::default())
+                .await
+                .unwrap()
+                .with_weak_store();
+            alice.tick().await.unwrap();
+            let id = std::iter::from_fn(|| authority.try_recv())
+                .find_map(|message| match message {
+                    super::SyncMessage::Read {
+                        id,
+                        span: super::ReadSpan::Live,
+                        ..
+                    } => Some(id),
+                    _ => None,
+                })
+                .expect("Alice's subscription sent a live read");
+
+            drop(stream);
+            alice.tick().await.unwrap();
+            assert!(
+                std::iter::from_fn(|| authority.try_recv()).any(|message| {
+                    matches!(message, super::SyncMessage::Unsubscribe { id: closed } if closed == id)
+                }),
+                "dropping Alice's weak subscription should unsubscribe read {id}"
+            );
+        });
+    }
+
     /// Alice's store writes the authority namespace inside a savepoint that
     /// rolls back. Only a committed namespace can be read afterward.
     ///

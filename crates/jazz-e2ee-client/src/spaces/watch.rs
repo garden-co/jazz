@@ -316,7 +316,8 @@ impl E2eeClient {
                 table,
                 WatchedRows::new(
                     db.subscribe(&db.prepare_query(&query)?, Default::default())
-                        .await?,
+                        .await?
+                        .with_weak_store(),
                 ),
             ));
         }
@@ -439,7 +440,10 @@ impl E2eeClient {
             }
             let listed = accounts.iter().cloned().collect::<Vec<_>>();
             let query = db.prepare_query(&account_query(table, &listed))?;
-            let stream = db.subscribe(&query, Default::default()).await?;
+            let stream = db
+                .subscribe(&query, Default::default())
+                .await?
+                .with_weak_store();
             self.shared.notice_member_changes();
             let mut members = self.shared.member_watch.borrow_mut();
             let mut rows = WatchedRows::new(stream);
