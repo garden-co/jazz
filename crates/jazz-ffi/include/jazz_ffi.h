@@ -255,6 +255,14 @@ void jazz_close(JazzHandle *handle);
 typedef int (*JazzTokenCallback)(void *ctx, const char *reason, char **token);
 
 /*
+ * From inside a token callback, returns 1 once Jazz stops waiting for this
+ * request (for example, after a cancelled session action), and 0 while
+ * Jazz still waits. Returns 0 on other threads. A callback that abandons
+ * its fetch should return nonzero with a NULL token.
+ */
+int jazz_token_request_cancelled(void);
+
+/*
  * Opens an app as an end user signing in with the app's bearer
  * ("auth": {"bearer": true}); cb and ctx stay valid, from any thread, until
  * jazz_close returns: that waits for a fetch in progress, and then the

@@ -911,6 +911,12 @@ pub unsafe extern "C" fn jazz_open_user(
     unsafe { open_host(config_json, Some((token_cb, ctx)), None, err) }
 }
 
+/// Reports whether Jazz stopped waiting for the calling thread's token callback.
+#[unsafe(no_mangle)]
+pub extern "C" fn jazz_token_request_cancelled() -> i32 {
+    i32::from(crate::core::host_token_request_cancelled())
+}
+
 /// A C host's token callback as a token provider, behind its handle's gate.
 fn host_tokens(
     cb: Callback,

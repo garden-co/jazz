@@ -108,7 +108,10 @@ sign-in, whose tokens a host callback gives (UniFFI
 `JazzHandle.open_with_tokens(config, TokenProvider)`, C
 `jazz_open_user(config, token_cb, ctx, err)`): it is called on a thread of
 its own with `connect`, `renew`, `expired` or `refresh` and returns the token
-or none (signed out). `session_state()` / `"session"` gives
+or none (signed out). C hosts that wait for another task can call
+`jazz_token_request_cancelled()` on the callback thread. It reports when Jazz
+has stopped waiting for that request, so the host can abandon the fetch and
+return a failure. `session_state()` / `"session"` gives
 `{"status": "signedIn"|"expired"|"signedOut", "user"?: {account, issuer,
 subject, claims, kind}}`; `sync_status()` / `"syncStatus"` gives `{"link":
 …}`; `watch_session` / `watch_sync` (C `jazz_watch(h, "session"|"sync", …)`,
