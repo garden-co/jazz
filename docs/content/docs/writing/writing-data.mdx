@@ -592,6 +592,10 @@ write recovered after a reload or made in another tab may still be waiting when 
 await db.waitForSync({ timeoutMs: 10_000 });
 ```
 
+In an encrypted app, `db.waitForSync()` and `synced` can miss a save made right after opening or
+reconnecting. Before you sign the user out, wait for their last saves with
+`wait({ tier: "global" })` instead. See [Sign out](/docs/e2ee/devices-and-recovery#sign-out).
+
 In Node, run a query first after a restart. Until then the client hasn't opened its store, and
 `db.waitForSync()` can return before changes from an earlier run are sent. In React Native, run a
 query and wait until `db.getSyncStatus().synced` is true instead: `db.waitForSync()` can return early
