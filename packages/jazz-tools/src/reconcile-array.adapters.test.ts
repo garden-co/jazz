@@ -138,6 +138,98 @@ describe("applyDelta on framework targets", () => {
     }
   }
 
+  // A row on several branches is nested once per branch, each time with its
+  // id. The steps add, change, reorder and take away such copies, and change
+  // only the parent.
+  it.each(["plain", "vue", "solid"] as const)("keeps every nested copy on %s targets", (wrap) => {
+    type Kids = [id: string, v: number][];
+    const frames: [name: string, kids: Kids][] = [
+      [
+        "a",
+        [
+          ["t", 1],
+          ["u", 5],
+        ],
+      ],
+      [
+        "a",
+        [
+          ["t", 1],
+          ["t", 2],
+          ["u", 5],
+        ],
+      ],
+      [
+        "renamed",
+        [
+          ["t", 1],
+          ["t", 2],
+          ["u", 5],
+        ],
+      ],
+      [
+        "renamed",
+        [
+          ["t", 1],
+          ["t", 3],
+          ["u", 5],
+        ],
+      ],
+      [
+        "again",
+        [
+          ["u", 5],
+          ["t", 0],
+          ["t", 1],
+          ["t", 3],
+        ],
+      ],
+      [
+        "again",
+        [
+          ["t", 3],
+          ["u", 6],
+        ],
+      ],
+      [
+        "last",
+        [
+          ["t", 3],
+          ["u", 6],
+          ["t", 4],
+        ],
+      ],
+      ["last", []],
+    ];
+    const vueTarget = reactive<Item[]>([]) as Item[];
+    const [store, setStore] = createStore<{ data: Item[] }>({ data: [] });
+    const target = wrap === "plain" ? [] : wrap === "vue" ? vueTarget : store.data;
+    const manager = new SubscriptionManager<Item>();
+    frames.forEach(([name, kids], step) => {
+      const delta = (
+        manager as unknown as {
+          handleDecodedDelta(
+            delta: DecodedRowDelta,
+            transform: () => Item,
+          ): SubscriptionDelta<Item>;
+        }
+      ).handleDecodedDelta(
+        [{ kind: step === 0 ? 0 : 2, id: "p", index: 0, row: wasmRow("p", name, 0) }],
+        () => ({ id: "p", name, kids: kids.map(([id, v]) => ({ id, v })) }),
+      );
+      const first = target[0]?.kids[0];
+      if (wrap === "solid")
+        setStore(
+          "data",
+          produce((current) => applyDelta(current, delta)),
+        );
+      else applyDelta(target, delta);
+      expect(plain(target)).toEqual([{ id: "p", name, kids: kids.map(([id, v]) => ({ id, v })) }]);
+      // A nested row that stays in place keeps its object.
+      if (step === 2) expect(target[0]!.kids[0]).toBe(first);
+    });
+  });
+
   it("does not rewrite a Vue array once per insert when a frame inserts many rows", () => {
     const manager = new SubscriptionManager<Item>();
     const initial = feed(

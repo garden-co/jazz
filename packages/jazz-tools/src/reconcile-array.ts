@@ -170,7 +170,9 @@ function clampIndex(index: number, length: number): number {
 /**
  * Reconcile a target array in-place to match a source array,
  * preserving object identity for items with matching result keys (or `id`
- * fields when no occurrence key is present).
+ * fields when no occurrence key is present). Where several items share a key,
+ * the first in the source matches the first in the target, and so on: a nested
+ * row that is on several branches is there once per branch, each with its id.
  *
  * Designed for reactive proxy systems (Svelte 5 $state, Vue ref) where
  * minimising property writes avoids unnecessary signal triggers.
@@ -187,14 +189,25 @@ function clampIndex(index: number, length: number): number {
  */
 export function reconcileArray<T extends { id: string }>(target: T[], source: T[]): void {
   const existing = new Map<string, T>();
+  // The further items of a key that several share, the next one last.
+  const further = new Map<string, T[]>();
   for (const item of target) {
-    existing.set(resultIdentity(item), item);
+    const key = resultIdentity(item);
+    if (!existing.has(key)) existing.set(key, item);
+    else if (further.has(key)) further.get(key)!.push(item);
+    else further.set(key, [item]);
   }
+  for (const items of further.values()) items.reverse();
 
   const result: T[] = [];
   for (const srcItem of source) {
-    const prev = existing.get(resultIdentity(srcItem));
+    const key = resultIdentity(srcItem);
+    const prev = existing.get(key);
     if (prev) {
+      // Each item matches once.
+      const next = further.get(key)?.pop();
+      if (next) existing.set(key, next);
+      else existing.delete(key);
       deepMerge(prev as Record<string, unknown>, srcItem as Record<string, unknown>);
       result.push(prev);
     } else {

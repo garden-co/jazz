@@ -247,4 +247,37 @@ describe("applyDelta through $state proxy", () => {
     expect(current![2]).toBe(aliceRef); // moved, identity preserved
     expect(current![2].score).toBe(5); // property updated
   });
+
+  // A row on several branches is nested once per branch, each time with its id.
+  it("keeps every nested copy of a row that is on several branches", () => {
+    type Project = { id: string; name: string; tasks: { id: string; title: string }[] };
+    const project = (name: string, titles: string[]): Project => ({
+      id: "p",
+      name,
+      tasks: titles.map((title) => ({ id: "t", title })),
+    });
+    let projects: Project[] = $state([project("Old", ["main"])]);
+
+    for (const [step, name, titles] of [
+      ["a copy arrives", "Old", ["main", "draft"]],
+      ["only the project changes", "New", ["main", "draft"]],
+      ["one copy changes", "New", ["main", "draft 2"]],
+      ["the copies change places", "New", ["draft 2", "main"]],
+      ["a third arrives in front", "New", ["a", "draft 2", "main"]],
+      ["only the project changes again", "Newer", ["a", "draft 2", "main"]],
+      ["copies leave", "Newer", ["main"]],
+    ] as [string, string, string[]][]) {
+      const before = [...projects[0]!.tasks];
+      applyDelta(projects, {
+        all: [project(name, titles)],
+        delta: [{ kind: 2, id: "p", index: 0 }],
+      });
+      flushSync();
+      expect($state.snapshot(projects), step).toEqual([project(name, titles)]);
+      // Each place keeps its object.
+      projects[0]!.tasks.slice(0, before.length).forEach((task, place) => {
+        expect(task === before[place], `${step}, place ${place}`).toBe(true);
+      });
+    }
+  });
 });
