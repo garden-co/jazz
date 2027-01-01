@@ -453,3 +453,202 @@ fn synced_results_recheck_written_rows_and_match_one_shot_reads() {
         "synced groups re-check written rows: {before:?} -> {after:?}"
     );
 }
+
+/// An optional include isn't in the query's SQL, so a list with one and the
+/// same list without it compile alike. Only the first follows the included
+/// rows, so neither may join the other's result, whichever opens first. Two
+/// lists with the same includes share one, in whatever order they name them.
+#[test]
+fn a_list_with_an_optional_include_does_not_join_the_plain_lists_result() {
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("lists")
+                    .column("name", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                TableSchemaBuilder::new("tasks")
+                    .fk_column("list", "lists")
+                    .fk_column("origin", "lists")
+                    .policies(allow_all_policies()),
+            )
+            .build(),
+    );
+    let plain = || Query::from("tasks");
+    let list = || Query::from("tasks").include("list");
+    let origin = || Query::from("tasks").include("origin");
+    let both = || list().include("origin");
+    let swapped = || origin().include("list").include("list");
+    for order in [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0], [1, 0, 4, 2, 3]] {
+        let db = block_on(Db::open(DbConfig::new(
+            schema.clone(),
+            DbIdentity {
+                node: NodeUuid::from_bytes([1; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        )))
+        .unwrap();
+        let insert = |table: &str, id: RowUuid, values: &[(&str, Value)]| {
+            block_on(db.insert(
+                table,
+                cells(values),
+                InsertOptions {
+                    row_id: Some(id),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        };
+        for n in 0..2 {
+            insert("lists", row(1, n), &[("name", Value::String("l".into()))]);
+        }
+        let (list_id, origin_id) = (row(1, 0), row(1, 1));
+        insert(
+            "tasks",
+            row(2, 0),
+            &[
+                ("list", Value::Uuid(list_id.0)),
+                ("origin", Value::Uuid(origin_id.0)),
+            ],
+        );
+        let queries = [plain(), list(), origin(), both(), swapped()];
+        let before = db.fanout_stats().shared_joins;
+        let mut live: Vec<(usize, Live)> = order
+            .into_iter()
+            .map(|n| {
+                let query = db.prepare_query(&queries[n]).unwrap();
+                let stream = block_on(db.subscribe(&query, ReadOpts::default())).unwrap();
+                let list = Live {
+                    query,
+                    identity: AuthorSubject::SYSTEM,
+                    stream,
+                    rows: Vec::new(),
+                    includes_room: n != 0,
+                };
+                (n, list)
+            })
+            .collect();
+        let shared = db.fanout_stats().shared_joins - before;
+        for (_, list) in &mut live {
+            apply(list);
+        }
+        for (renamed, told) in [(list_id, [1, 3, 4]), (origin_id, [2, 3, 4])] {
+            block_on(db.update(
+                "lists",
+                renamed,
+                cells(&[("name", Value::String("new".into()))]),
+                Default::default(),
+            ))
+            .unwrap();
+            for (n, list) in &mut live {
+                assert_eq!(
+                    apply(list).contains(&row(2, 0)),
+                    told.contains(n),
+                    "opened in order {order:?}: query {n}"
+                );
+            }
+        }
+        assert_eq!(
+            shared, 1,
+            "{order:?}: only the lists with both includes share"
+        );
+    }
+}
+
+/// The same list read in two branches, where only the included table has
+/// branches: the list's SQL is the same in both, but each is told of its own
+/// branch's included rows, whichever opens first.
+#[test]
+fn a_list_with_an_include_is_told_of_its_own_branch() {
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("lists")
+                    .column("branch", ColumnType::Text)
+                    .column("name", ColumnType::Text)
+                    .branch_by("branch")
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                TableSchemaBuilder::new("tasks")
+                    .fk_column("list", "lists")
+                    .policies(allow_all_policies()),
+            )
+            .build(),
+    );
+    let on =
+        |name: &str| jazz::protocol::BranchSelector::new([("branch", Value::String(name.into()))]);
+    for order in [["main", "draft"], ["draft", "main"]] {
+        let db = block_on(Db::open(DbConfig::new(
+            schema.clone(),
+            DbIdentity {
+                node: NodeUuid::from_bytes([1; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        )))
+        .unwrap();
+        let list = row(1, 0);
+        for branch in order {
+            block_on(db.insert(
+                "lists",
+                cells(&[("name", Value::String("l".into()))]),
+                InsertOptions {
+                    row_id: Some(list),
+                    target: jazz::db::ExactWriteTarget::Branch(on(branch)),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        }
+        block_on(db.insert(
+            "tasks",
+            cells(&[("list", Value::Uuid(list.0))]),
+            InsertOptions {
+                row_id: Some(row(2, 0)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let mut live = order.map(|branch| {
+            let query = db
+                .prepare_query(&Query::from("tasks").include("list"))
+                .unwrap();
+            let view = ReadOpts::default().branch_view(on(branch), None);
+            let stream = block_on(db.subscribe(&query, view)).unwrap();
+            let list = Live {
+                query,
+                identity: AuthorSubject::SYSTEM,
+                stream,
+                rows: Vec::new(),
+                includes_room: true,
+            };
+            (branch, list)
+        });
+        for (_, list) in &mut live {
+            apply(list);
+        }
+        for renamed in order {
+            block_on(db.update(
+                "lists",
+                list,
+                cells(&[("name", Value::String(format!("new on {renamed}")))]),
+                jazz::db::UpdateOptions {
+                    target: jazz::db::WriteTarget::BranchView {
+                        head: on(renamed),
+                        base: None,
+                    },
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+            for (branch, list) in &mut live {
+                assert_eq!(
+                    apply(list).contains(&row(2, 0)),
+                    *branch == renamed,
+                    "opened in order {order:?}: {branch}'s list, renamed on {renamed}"
+                );
+            }
+        }
+    }
+}

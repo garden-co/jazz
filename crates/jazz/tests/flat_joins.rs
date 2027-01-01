@@ -18,7 +18,7 @@ use jazz::db::{
     SubscriptionStream, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
-use jazz::query::{Query, col, eq, lit};
+use jazz::query::{Query, col, eq, lit, table};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
@@ -259,6 +259,62 @@ fn flat_join_subscriptions_address_occurrences() {
     assert_eq!(added.concat(), [tuple("bob", "b2", post(5))]);
     assert_eq!(removed, [(user(1), vec![post(2)])]);
     assert_eq!(updated.concat(), [tuple("ada", "a1, edited", post(1))]);
+}
+
+/// Flat joins that differ only in what they call a source have the same SQL.
+/// Each gets its rows under its own names, when it opens and after a change,
+/// and two with the same names share one result.
+#[test]
+fn flat_join_subscriptions_keep_their_own_source_names() {
+    let named = |root: &str, joined: &str| {
+        Query::from(table("users").alias(root)).flat_join(
+            table("posts").alias(joined),
+            format!("{root}.name"),
+            format!("{joined}.author_name"),
+        )
+    };
+    let db = open(schema(None), 1);
+    seed(&db);
+    let names = [("u", "alpha"), ("u", "beta"), ("v", "beta"), ("u", "beta")];
+    let before = db.fanout_stats().shared_joins;
+    let mut live = names.map(|(root, joined)| {
+        let query = db.prepare_query(&named(root, joined)).unwrap();
+        block_on(db.subscribe(&query, ReadOpts::default())).unwrap()
+    });
+    let shared = db.fanout_stats().shared_joins - before;
+    let titles = |stream: &mut SubscriptionStream, root: &str, joined: &str| {
+        let mut titles = Vec::new();
+        for event in drain(stream) {
+            let SubscriptionEvent::Delta { added, updated, .. } = event else {
+                panic!("unexpected event {event:?}");
+            };
+            for row in added.iter().chain(&updated) {
+                titles.push((
+                    cell(&row.row, &format!("{root}.name")),
+                    cell(&row.row, &format!("{joined}.title")),
+                ));
+            }
+        }
+        titles.sort();
+        titles
+    };
+    let pair = |name: &str, title: &str| (Some(name.to_owned()), Some(title.to_owned()));
+    for (stream, (root, joined)) in live.iter_mut().zip(names) {
+        assert_eq!(
+            titles(stream, root, joined),
+            [pair("ada", "a1"), pair("ada", "a2"), pair("bob", "b1")],
+            "{root}, {joined}"
+        );
+    }
+    post_by(&db, 5, "bob", "b2", "bob");
+    for (stream, (root, joined)) in live.iter_mut().zip(names) {
+        assert_eq!(
+            titles(stream, root, joined),
+            [pair("bob", "b2")],
+            "{root}, {joined}"
+        );
+    }
+    assert_eq!(shared, 1, "only the two with the same names share");
 }
 
 /// Each source is read through its own read policy: a joined row the

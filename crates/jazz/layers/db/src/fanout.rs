@@ -500,6 +500,9 @@ struct GroupKey {
     renames: String,
     sql: String,
     params: String,
+    /// The names of the columns each row has: a flat join's start with its
+    /// sources' names, which the SQL doesn't show.
+    columns: Vec<String>,
     /// Set only when the SQL depends on the identity's session (array
     /// relations, read as the identity, always may): the identity and where
     /// its claims come from. A registry-following read and one carrying
@@ -509,9 +512,12 @@ struct GroupKey {
     /// The array relations nested in each row: queries that differ only
     /// in them compile to the same root SQL.
     relations: String,
-    /// The branch view those relations are read in: the root SQL names it
-    /// only where the root table is branched.
-    relations_view: Option<String>,
+    /// The optional includes: they only shape output, so queries that differ
+    /// only in them compile to the same SQL, but follow different tables.
+    includes: BTreeSet<String>,
+    /// The branch view those relations and includes are read in: the root
+    /// SQL names it only where the root table is branched.
+    related_view: Option<String>,
     /// The parts of large values each row is read in: queries that differ
     /// only in them compile to the same SQL too.
     partial: String,
@@ -1205,13 +1211,26 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             renames: renames(prepared.schema.as_ref().unwrap_or(&self.owner())),
             sql: compiled.sql.clone(),
             params: format!("{:?}", compiled.params),
+            columns: compiled
+                .projection
+                .iter()
+                .map(|(name, ..)| name.clone())
+                .collect(),
             identity: (session_used || !prepared.query.array_subqueries.is_empty())
                 .then(|| format!("{identity:?} {:?}", prepared.fixed_claims_for(effective))),
             relations: format!("{:?}", prepared.query.array_subqueries),
-            relations_view: (!prepared.query.array_subqueries.is_empty())
-                .then(|| read.view.clone())
-                .flatten()
-                .map(|view| format!("{view:?}")),
+            includes: prepared
+                .query
+                .includes
+                .iter()
+                .filter(|include| !include.require)
+                .map(|include| include.path.clone())
+                .collect(),
+            related_view: (!prepared.query.array_subqueries.is_empty()
+                || !prepared.query.includes.is_empty())
+            .then(|| read.view.clone())
+            .flatten()
+            .map(|view| format!("{view:?}")),
             partial: format!("{:?}", compiled.partial),
             splices: read.splices.clone(),
             position: format!("{:?}", read.position),
