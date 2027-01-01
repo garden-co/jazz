@@ -260,6 +260,10 @@ Signing out of a browser keeps the saved keys, so the next sign-in there can rea
 shared computer, open the client with `clearOnSignOut: true`. Sign-out then wipes the account's
 local data and its saved keys. When the user signs in again, the browser is a new device.
 
+Before you sign the user out, wait for their last saves with `wait({ tier: "global" })`. In an
+encrypted app, a save made right after opening or reconnecting may still be waiting for a check of
+the key, and signing out loses it. `pendingUploads` and `synced` don't show such a save.
+
 ## Reset an account
 
 A user who has lost every device and has no recovery key can start over. Allow this in
