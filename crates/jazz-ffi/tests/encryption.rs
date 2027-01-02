@@ -1474,13 +1474,13 @@ async fn a_disconnected_host_app_creates_a_space_and_writes_to_it() {
 /// Contract: a backend client opened through the C ABI (`jazz_open_user`
 /// with a credential) holds no keys, and reads an encrypted table as rows
 /// without the encrypted column or its equality token: with `all`, `one`, a
-/// filter, a cursor, an include of a plain table, and live. Selecting the
-/// column is refused.
+/// filter, a cursor, an include of a plain table, and live, alice's change
+/// of a row included. Selecting the column or filtering on it is refused.
 ///
 /// ```text
 /// alice ──encrypted tasks──► server ──► machine (keyless)
 ///                                        ├ all, one, subscribe: no title ✓
-///                                        └ selects title ✗
+///                                        └ selects or filters on title ✗
 /// ```
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_c_backend_reads_an_encrypted_table_without_its_encrypted_column() {
@@ -1505,12 +1505,17 @@ async fn a_c_backend_reads_an_encrypted_table_without_its_encrypted_column() {
         let _ = events.send((kind.to_owned(), parse(json)));
     }
 
-    let app = start().await;
+    // The fixture's permissions, and members may change a task.
+    let permissions = std::fs::read_to_string(format!("{DIR}/jazz.permissions.json")).unwrap();
+    let mut permissions = parse(&permissions);
+    permissions["tables"]["tasks"]["update"] = json!("allowedTo.read(project)");
+    let permissions = permissions.to_string();
+    let files = jazz_app_support::AppFiles::read(DIR).unwrap();
+    let app = App::start_with(files.with_permissions(permissions.clone())).await;
     let device = app.config();
     let mut config = parse(&device);
     config["auth"] = json!({ "credential": true });
-    config["permissions"] =
-        json!(std::fs::read_to_string(format!("{DIR}/jazz.permissions.json")).unwrap());
+    config["permissions"] = json!(permissions);
     config.as_object_mut().unwrap().remove("environment");
     let config = CString::new(config.to_string()).unwrap();
     tokio::task::spawn_blocking(move || {
@@ -1564,12 +1569,20 @@ async fn a_c_backend_reads_an_encrypted_table_without_its_encrypted_column() {
         let included = read(c"one", with("include", json!([{ "relation": "project" }]))).unwrap();
         assert_eq!(included["project"]["id"], json!(project), "{included}");
         assert_eq!(included.get("title"), None, "{included}");
-        let refused = read(c"all", with("select", json!(["title"]))).unwrap_err();
-        let message = refused["message"].as_str().unwrap();
-        assert!(
-            message.contains("an encrypted column selected"),
-            "{refused}"
-        );
+        // Without keys the column has its stored type, bytes: a filter's
+        // value is base64.
+        let by_title = json!([{ "column": "title", "op": "eq", "value": "QUxJQ0U=" }]);
+        for (query, named) in [
+            (
+                with("select", json!(["title"])),
+                "an encrypted column selected",
+            ),
+            (with("where", by_title), "an encrypted column filtered"),
+        ] {
+            let refused = read(c"all", query).unwrap_err();
+            let message = refused["message"].as_str().unwrap();
+            assert!(message.contains(named), "{refused}");
+        }
 
         let (events, seen) = std::sync::mpsc::channel();
         let events: Box<Events> = Box::new(events);
@@ -1590,8 +1603,9 @@ async fn a_c_backend_reads_an_encrypted_table_without_its_encrypted_column() {
             while rows.len() < count {
                 let (kind, delta) = seen.recv_timeout(Duration::from_secs(30)).unwrap();
                 assert_eq!(kind, "delta", "{delta}");
-                for added in delta["added"].as_array().unwrap() {
-                    let mut row = added.clone();
+                let added = delta["added"].as_array().unwrap();
+                for row in added.iter().chain(delta["updated"].as_array().unwrap()) {
+                    let mut row = row.clone();
                     row.as_object_mut().unwrap().remove("$key");
                     rows.push(row);
                 }
@@ -1600,7 +1614,14 @@ async fn a_c_backend_reads_an_encrypted_table_without_its_encrypted_column() {
         };
         assert_eq!(until(2), [first.clone(), second.clone()]);
         let third = add("c");
-        assert_eq!(until(3), [first, second, third]);
+        assert_eq!(until(3), [first, second, third.clone()]);
+        let id = third["id"].as_str().unwrap().to_owned();
+        let change = json!({ "title": "CHANGED-BY-ALICE", "label": "d" });
+        alice
+            .update("tasks".into(), id.clone(), change.to_string())
+            .unwrap();
+        let changed = json!({ "id": id, "projectId": project, "label": "d" });
+        assert_eq!(until(4)[3], changed);
         // SAFETY: nothing else uses the subscription or the handle.
         unsafe {
             jazz_ffi::c_abi::jazz_unsubscribe(live);

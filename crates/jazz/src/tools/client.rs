@@ -51,7 +51,7 @@ use crate::protocol::{BranchSelector, BranchViewBase, ReadViewSourceSpec, Snapsh
 use crate::query::Query;
 use crate::records::Value as CoreValue;
 use crate::schema::history;
-use crate::tools::deployment::artifact::encryption::is_equality_token_column;
+use crate::tools::deployment::artifact::encryption::{EQUALITY_PREFIX, is_equality_token_column};
 use crate::tools::native_transport_connector::{
     NativeTransportConnector, NativeTransportError, NativeTransportFuture, NativeTransportLink,
     NativeTransportRequest, NativeTransportTerminal, NativeTransportTerminalFuture,
@@ -3816,14 +3816,19 @@ impl<'a> Decoder<'a> {
             .shared
             .encryption_entry(history::history_source_table(&query.table).unwrap_or(&query.table));
         // A backend of an app that declares encryption has no encryption
-        // runtime, so no keys: its rows come without their encrypted cells.
+        // runtime, so no keys: its rows come without their encrypted cells,
+        // and without any whose name has the prefix of an equality token.
         // One it selects by name is refused before it gets here.
-        let sealed = encryption
-            .filter(|_| query.select.is_none() && self.shared.encryption.is_none())
-            .map(|entry| &entry.columns);
+        let keyless = query.select.is_none()
+            && self.shared.encryption.is_none()
+            && self.shared.encryption_declarations.is_some();
+        let withheld = |name: &str| {
+            name.starts_with(EQUALITY_PREFIX)
+                || encryption.is_some_and(|entry| entry.columns.contains_key(name))
+        };
         let mut fields: Vec<_> = projected(query, table_schema, encryption)
             .into_iter()
-            .filter(|name| !sealed.is_some_and(|columns| columns.contains_key(name)))
+            .filter(|name| !(keyless && withheld(name)))
             .map(|name| {
                 let ty = column_type(table_schema, &name);
                 (name, ty)
