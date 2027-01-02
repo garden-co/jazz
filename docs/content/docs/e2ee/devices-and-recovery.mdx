@@ -183,11 +183,12 @@ To recover devices frozen this way, on `encryption.systemPolicies` 2:
 2. Let those users open the updated app. A device is no longer frozen for what comes after the
    lowering: it publishes its keys, moves its account to a post-quantum key and can approve devices
    again.
-3. Optionally raise it back to `"refuse"`, once `await jazz.encryption.keyCounts()` shows
-   `unpublished: 0` (and `jazz.deviceAccounts.keyCounts()` too, if you lowered it). The recovered
-   accounts keep working. Raising freezes again every active device that hasn't published by then,
-   including devices that clients on older releases enrolled while the setting was lowered; one
-   that is its account's only device stays frozen until you lower it again.
+3. Stay on `"unpublished-only"`, unless you need `"refuse"` and have [checked the recovery
+   keys](#recovery-keys-and-refuse). Then also wait until `await jazz.encryption.keyCounts()` shows
+   `unpublished: 0` (and `jazz.deviceAccounts.keyCounts()` too, if you lowered it). Raising freezes
+   again every active device that hasn't published by then, including devices that clients on older
+   releases enrolled while the setting was lowered; one that is its account's only device stays
+   frozen until you lower it again.
 
 On system policies 1, a device publishes but its account keeps its classical key, so move the app to
 2 before you raise the setting again.
@@ -203,8 +204,9 @@ unpublished. With the right environment label (below), `unpublished: 0` means ra
 reading them and raising the setting isn't in them. They follow an account's public history only,
 so an account whose private history its devices refuse may differ. The Inspector's Sessions page
 shows the same counts. Move to `"unpublished-only"` once your users are on
-a release that publishes, and to `"refuse"` when `unpublished` is zero or the remaining devices can
-be left behind. Moving back to `"accept"` later doesn't let clients on older releases back in.
+a release that publishes, and stay there: `unpublished: 0` doesn't cover
+[recovery keys](#recovery-keys-and-refuse). Moving back to `"accept"` later doesn't let clients on
+older releases back in.
 
 A key row's signature covers the environment label your clients open the app in, which the core
 doesn't store. `keyCounts()` checks the rows under your backend's own label (`"dev"` by default);
@@ -242,6 +244,69 @@ These reports, from `onReport`, tell you about the upgrade:
 Apps that pass an explicit list of allowed mechanisms must add the post-quantum ones,
 `jazz.wrap.hpke-xwing` v1 and `jazz.sign.mldsa65-ed25519` v1. See
 [Encryption limits](/docs/e2ee/limits#post-quantum-keys) for what an upgrade doesn't cover.
+
+### Recovery keys and `"refuse"`
+
+`keyCounts()` counts devices. It doesn't count recovery keys: the account secret of a device
+account, or a recovery phrase or passkey. So `unpublished: 0` doesn't show that every account can
+still be recovered. A recovery key that hasn't published its post-quantum keys when the core takes
+`"refuse"` can't let a new device in. If the user then loses all their devices, they can't get back
+to their encrypted data with it.
+
+Recovery keys registered on 2.0.0-beta.11 or later publish as they are registered. Older ones
+publish later:
+
+- **An account secret** publishes when one of the account's active devices starts on an updated
+  release.
+- **A phrase or passkey** publishes only when it is registered again or used to restore. Starting
+  the app isn't enough.
+
+**Which setting to use**
+
+- **A new app that started at `"refuse"`** can stay there. The exception is an app whose first
+  encrypted account came from an older release. Lower both settings, as in the steps for frozen
+  devices above, before that user opens the updated app. If they opened it while
+  `encryption.classicalKeys` was still `"refuse"`, lowering it later doesn't repair their account
+  secret, and they can't add a device with it. If your app has its own sign-in, let them link their
+  account to it and create a recovery phrase with `recovery.enable`. Otherwise, that device stays
+  the only one of their devices that can open their encrypted data.
+- **An existing app** should stay on `"unpublished-only"`. Unlike under `"refuse"`, keys are then
+  still sent under X25519 to anyone who hasn't published: the account's key to devices and recovery
+  keys, and space keys to members whose account hasn't moved to a post-quantum key. Someone who
+  records them could open them, and the data they protect, later with a quantum computer. A device
+  that hasn't published can also still sign with Ed25519 alone.
+- **An existing app you already raised to `"refuse"`** should be lowered to `"unpublished-only"`
+  now, while users still have their devices: call
+  `await jazz.encryption.setClassicalKeys("unpublished-only")` once. If you pass
+  `classicalKeys: "refuse"` to `createJazz`, change that first, or the next start raises it again.
+  Clients on older releases stay refused.
+
+Apart from that exception, this is only about `encryption.classicalKeys`.
+`deviceAccounts.classicalKeys` is a separate setting and can stay as it is.
+
+**Check an account on one of its active devices**
+
+```ts
+const keys = await db.encryption.recovery.list();
+const unpublished = keys.filter((key) => !key.postQuantum);
+```
+
+In the native clients, the `recoveryList` operation returns the same list. If `keys` is empty, the
+account has no recovery key that works. If `unpublished` isn't empty:
+
+1. If the app is at `"refuse"`, lower the setting first, as above.
+2. For a device account, start the app once more on an active device. For other accounts, have the
+   user enter their phrase again and pass it to `recovery.register(phrase)`, or create a new
+   recovery key with `recovery.enable` and retire the old one with `recovery.retire(id)`.
+3. Call `recovery.list()` again. The key the user keeps must be listed with `postQuantum: true`.
+
+An account that began as a guest and signed up later can keep listing its old account secret with
+`postQuantum: false`. That's fine if the user has another recovery key that has published. Once they
+have signed up, the old secret can't be retired, and on `"unpublished-only"` it still receives the
+account's key under X25519.
+
+The backend can't run this check for your users. Raise an existing app to `"refuse"` only if the
+accounts that haven't passed it can be left without recovery.
 
 ## Remove a device
 
