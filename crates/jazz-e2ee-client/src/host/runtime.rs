@@ -480,6 +480,47 @@ impl Gate {
 /// delivery pass over every space this device holds keys of, answered here.
 type Command = futures::channel::oneshot::Sender<Result<Value, String>>;
 
+/// What ends when the caller of an operation that has started stops
+/// waiting for it (its limit passed, or it was cancelled).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interrupted {
+    /// The wait: the operation goes on, and the caller can ask again for
+    /// what it needs to go on itself.
+    Wait,
+    /// Nothing: the caller gets the operation's result, as it can't be had
+    /// again.
+    Nothing,
+}
+
+/// What an interruption ends of `op`, `None` for an operation that is not
+/// listed: the runtime refuses it as unknown, so a new one must be listed.
+pub fn interrupted(op: &str) -> Option<Interrupted> {
+    Some(match op {
+        // A device answers one challenge, and its answer alone brings the
+        // code to compare.
+        "answer"
+        // A caller that wasn't told challenges again. That replaces the
+        // approval kept here, and a device that answered the first challenge
+        // can't answer another.
+        | "challenge"
+        // Whose removal it completed: the next call only tells of the
+        // requests still open.
+        | "completeRemovals"
+        // Asked again, a discarded write reads as one already sent.
+        | "discardWaitingWrite"
+        // It empties the queue it answers with.
+        | "reportsForListener" => Interrupted::Nothing,
+        "approvalCode" | "approve" | "deviceId" | "devices" | "keysCompact" | "keysDeliver"
+        | "keysRecoverRotation" | "keysRotate" | "membersDelivered" | "mergeResolutionMetrics"
+        | "prepareSpace" | "ready" | "recoveryAtStart" | "recoveryCreate" | "recoveryList"
+        | "recoveryRegister" | "recoveryRestore" | "recoveryRetire" | "recoveryWithdraw"
+        | "remove" | "requestRemoval" | "resetAccount" | "retryWithCurrentKey" | "retryWrite"
+        | "setOnline" | "shutdown" | "spaceRow" | "spaces" | "state" | "useSpace"
+        | "waitingWrites" => Interrupted::Wait,
+        _ => return None,
+    })
+}
+
 /// The refusal of `ready()` once the runtime is built.
 pub const ALREADY_BUILT: &str = "the runtime is already built";
 /// The refusal of `ready()` while an earlier build has not settled.
@@ -1305,7 +1346,19 @@ impl Encryption {
     pub fn call(
         self: &Rc<Self>,
         op: String,
+        args: Value,
+    ) -> LocalBoxFuture<'static, Result<Value, String>> {
+        self.call_if(op, args, || true)
+    }
+
+    /// [`Self::call`], for a caller that may stop waiting: `begin` is asked
+    /// once, when the operation has its turn (at once for one that takes
+    /// none), and if it says no the operation does nothing.
+    pub fn call_if(
+        self: &Rc<Self>,
+        op: String,
         mut args: Value,
+        begin: impl Fn() -> bool + 'static,
     ) -> LocalBoxFuture<'static, Result<Value, String>> {
         let this = Rc::clone(self);
         let secret = args.get_mut("secret").and_then(|value| match value {
@@ -1324,6 +1377,7 @@ impl Encryption {
                 &args,
                 phrase,
                 secret.as_ref().map(|text| text.as_str()),
+                begin,
             )
             .await
         })
@@ -1345,7 +1399,38 @@ impl Encryption {
         args: &Value,
         phrase: Option<Result<RecoverySecret, String>>,
         secret: Option<&str>,
+        begin: impl Fn() -> bool,
     ) -> Result<Value, String> {
+        // The delivery pass belongs to the loop, which takes its turn itself.
+        // A space's row is a local catalogue lookup: it never waits for the
+        // loop's work.
+        let takes_turn = !matches!(
+            op,
+            "keysDeliver"
+                | "membersDelivered"
+                | "keysCompact"
+                | "retryWrite"
+                | "prepareSpace"
+                | "retryWithCurrentKey"
+                | "waitingWrites"
+                // It may wait for the browser's worker.
+                | "discardWaitingWrite"
+                | "spaceRow"
+                // Answered below, before the others' turns.
+                | "shutdown"
+                | "state"
+                | "spaces"
+                | "useSpace"
+                | "setOnline"
+                | "reportsForListener"
+                | "recoveryAtStart"
+                | "recoveryWithdraw"
+                | "mergeResolutionMetrics"
+        );
+        let withdrawn = || "interrupted: the caller stopped waiting before it began".to_owned();
+        if !takes_turn && !begin() {
+            return Err(withdrawn());
+        }
         if op == "shutdown" {
             // The loop can be holding the store lock while waiting for its
             // save to settle. Keep driving it until the client is closed.
@@ -1435,21 +1520,17 @@ impl Encryption {
                 &self.client.merge_resolution_metrics(),
             ));
         }
-        // The delivery pass belongs to the loop, which takes its turn itself.
-        // A space's row is a local catalogue lookup: it never waits for the
-        // loop's work.
-        let _turn = match op {
-            "keysDeliver"
-            | "membersDelivered"
-            | "keysCompact"
-            | "retryWrite"
-            | "prepareSpace"
-            | "retryWithCurrentKey"
-            | "waitingWrites"
-            // It may wait for the browser's worker.
-            | "discardWaitingWrite"
-            | "spaceRow" => None,
-            _ => Some(self.gate.enter().await),
+        if interrupted(op).is_none() {
+            return Err(format!("unknown encryption operation `{op}`"));
+        }
+        let _turn = if takes_turn {
+            let turn = self.gate.enter().await;
+            if !begin() {
+                return Err(withdrawn());
+            }
+            Some(turn)
+        } else {
+            None
         };
         let (client, db) = (&self.client, &*self.db);
         client.ensure_open().map_err(describe)?;
@@ -3595,6 +3676,24 @@ mod zeroized_allocation;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Contract: an interruption never costs a caller a result it can't have
+    /// again. Lower-level, as a host can't time a limit to fall inside the
+    /// two local operations (`discardWaitingWrite`, `reportsForListener`).
+    #[test]
+    fn an_interruption_leaves_the_results_that_cannot_be_had_again() {
+        for op in [
+            "answer",
+            "challenge",
+            "completeRemovals",
+            "discardWaitingWrite",
+            "reportsForListener",
+        ] {
+            assert_eq!(interrupted(op), Some(Interrupted::Nothing), "{op}");
+        }
+        assert_eq!(interrupted("keysRotate"), Some(Interrupted::Wait));
+        assert_eq!(interrupted("noSuchCall"), None);
+    }
 
     /// A retry already due is never published as a deadline: the host
     /// drops a past one, and it would hide every later deadline with it.

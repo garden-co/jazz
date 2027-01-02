@@ -161,6 +161,11 @@ mod plan {
         }
     }
 
+    /// With the feature off every operation is refused.
+    pub(super) fn answers_regardless(_op: &str) -> bool {
+        false
+    }
+
     /// With the feature off there are no keyless hooks.
     #[cfg_attr(not(feature = "unstable-endpoint"), allow(dead_code))]
     pub(crate) fn keyless(
@@ -410,12 +415,23 @@ mod plan {
         }
     }
 
-    /// One call of the runtime, on the client's thread.
-    pub(super) async fn call(op: String, args: Value) -> Result<Value> {
+    /// One call of the runtime, on the client's thread. `begin` is asked
+    /// when it has its turn: if it says no, the call does nothing.
+    pub(super) async fn call(
+        op: String,
+        args: Value,
+        begin: impl Fn() -> bool + 'static,
+    ) -> Result<Value> {
         let runtime = device()?;
-        polled(&runtime, runtime.call(op, args))
+        polled(&runtime, runtime.call_if(op, args, begin))
             .await
             .map_err(failure)
+    }
+
+    /// Whether `op`, once started, answers its caller even after an
+    /// interruption.
+    pub(super) fn answers_regardless(op: &str) -> bool {
+        host::interrupted(op) == Some(host::Interrupted::Nothing)
     }
 
     pub(super) fn state() -> Result<Value> {
@@ -611,38 +627,63 @@ impl Encryption {
     /// itself: take the string out of the answer (`Value::take`) into a
     /// zeroizing buffer, and keep no other copy.
     ///
-    /// A control ([`Jazz::controlled`]) ends only the wait: an operation
-    /// that had started goes on, and may still take effect.
+    /// A control ([`Jazz::controlled`]) that ends before the operation has
+    /// its turn withdraws it: it does nothing. After that only the wait
+    /// ends: the operation goes on, and may still take effect. One whose
+    /// result can't be had again (`answer`, `challenge`, `completeRemovals`,
+    /// `discardWaitingWrite`) isn't cut short once it has started.
     pub async fn call(&self, op: &str, args: Value) -> Result<Value> {
+        // Whether the operation began before its control ended: decided once,
+        // by its turn or by the end of the wait, whichever comes first.
+        let began = std::sync::Arc::new(std::sync::OnceLock::new());
         let call = async {
-            with_runtime!(self, (op, args), {
+            let began = std::sync::Arc::clone(&began);
+            with_runtime!(self, (op, args, began), {
                 let op = op.to_owned();
                 let control = self.jazz.control.clone();
                 move |_| async move {
-                    if let Some(reason) =
-                        control.as_ref().and_then(crate::CallControl::interruption)
-                    {
-                        return Err(Error::Interrupted { reason });
+                    let ended = move || control.as_ref().and_then(crate::CallControl::interruption);
+                    let begin = {
+                        let (began, ended) = (std::sync::Arc::clone(&began), ended.clone());
+                        move || *began.get_or_init(|| ended().is_none())
+                    };
+                    let answer = plan::call(op, args, begin).await;
+                    match (began.get(), ended()) {
+                        (Some(false), Some(reason)) => Err(Error::Interrupted { reason }),
+                        _ => answer,
                     }
-                    // It waits on the runtime's own client, whose waits the
-                    // control doesn't end: dropped halfway, an operation
-                    // could leave what it committed unfinished.
-                    plan::call(op, args).await
                 }
             })
         };
+        self.until_interrupted(call, || {
+            !*began.get_or_init(|| false) || !plan::answers_regardless(op)
+        })
+        .await
+    }
+
+    /// Waits for `call`, whose work goes on without its caller, until this
+    /// handle's control ends. Then it still waits if `ends`, asked once,
+    /// says no.
+    async fn until_interrupted<T>(
+        &self,
+        call: impl Future<Output = Result<T>>,
+        ends: impl FnOnce() -> bool,
+    ) -> Result<T> {
         let Some(control) = &self.jazz.control else {
             return call.await;
         };
+        let mut call = std::pin::pin!(call);
         let mut ended = control.signal();
         tokio::select! {
             biased;
-            answer = call => answer,
-            _ = ended.wait_for(|ended| *ended) => {
-                let reason = control.interruption().expect("the control ended");
-                Err(Error::Interrupted { reason })
-            }
+            answer = &mut call => return answer,
+            _ = ended.wait_for(|ended| *ended) => {}
         }
+        if ends() {
+            let reason = control.interruption().expect("the control ended");
+            return Err(Error::Interrupted { reason });
+        }
+        call.await
     }
 
     /// Verifies the account, enrols this device or founds the account's
@@ -652,17 +693,20 @@ impl Encryption {
     /// `active`, `awaiting-approval` or `reenrolled`. Closing the app (or
     /// this handle) ends the wait: [`Error::Stopped`].
     pub async fn ready(&self, timeout: Duration) -> Result<String> {
-        with_runtime!(self, timeout, {
-            let started = std::time::Instant::now();
-            move |client: jazz::tools::JazzClient| async move {
-                // The runtime's loop goes on verifying; only this wait ends.
-                tokio::select! {
-                    biased;
-                    ready = plan::ready(timeout.saturating_sub(started.elapsed())) => ready,
-                    () = client.waits_ended() => Err(Error::Stopped),
+        let call = async {
+            with_runtime!(self, timeout, {
+                let started = std::time::Instant::now();
+                move |client: jazz::tools::JazzClient| async move {
+                    // The runtime's loop goes on verifying; only this wait ends.
+                    tokio::select! {
+                        biased;
+                        ready = plan::ready(timeout.saturating_sub(started.elapsed())) => ready,
+                        () = client.waits_ended() => Err(Error::Stopped),
+                    }
                 }
-            }
-        })
+            })
+        };
+        self.until_interrupted(call, || true).await
     }
 
     /// What the runtime's loop is doing: `{ status, error, stage }`.
