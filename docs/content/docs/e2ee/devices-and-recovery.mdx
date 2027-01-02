@@ -43,8 +43,11 @@ match.
 whether the new device shows the same one. A wrong code approves nothing. The new device learns of
 a challenge within about 30 seconds.
 
-The native clients have the same calls on their encryption handle: `devices`, `challenge`,
-`answer`, `approvalCode`, `approve` and `removeDevice`.
+The Swift, Kotlin and Go clients have the same calls on their encryption handle: `devices`,
+`challenge`, `answer`, `approvalCode`, `approve` and `removeDevice`, with a capital first letter in
+Go. Rust makes them by name, such as `call("approvalCode", …)`, and its name for `removeDevice` is
+`remove`. In all four, `requestRemoval`, `recoveryList`, `recoveryRetire` and `resetAccount` go
+through `call` too.
 
 ## Set up recovery
 
@@ -276,33 +279,46 @@ call fails with `no-other-device`.
 
 ## Without a connection
 
-Some calls change the account on the server, so they need a connection:
+These calls change the account on the server:
 
-- approving a device: `devices.challenge`, `devices.answer` and `approve`
-- removing one: `devices.remove` and `devices.requestRemoval`
-- registering, restoring and retiring a recovery key
+- `devices.challenge`, `devices.answer`, and `approve` on the session that `challenge` returns
+- `devices.remove` and `devices.requestRemoval`
+- `recovery.enable`, `register`, `restore`, `restoreFromPasskey` and `retire`
 - `resetAccount`
 
-While the connection is down, these calls don't fail. Each one waits for as long as it takes and
-finishes once the connection is back. Until then, other encryption calls on the same client wait
-behind it, such as `devices.list()` and `keys.rotate(space)`. Reads and writes that use keys the
-device already holds go on.
+These are the TypeScript names. See [Approve a device](/docs/e2ee/devices-and-recovery#approve-a-device)
+and [Set up recovery](/docs/e2ee/devices-and-recovery#set-up-recovery) for the native ones.
 
-Your app can stop waiting, but that doesn't cancel the call. While the client stays open, the work
-goes on and takes effect once the connection is back:
+While the connection is down, these calls wait, however long that takes, then finish or fail once
+it's back. Other encryption calls on the same client, such as `devices.list()`, wait behind them.
+Local reads and writes in spaces whose keys the device holds go on.
 
-- **TypeScript**: race the promise against a timer.
-- **Rust**: wrap the call in `tokio::time::timeout`.
-- **Go**: pass a `ctx` with a deadline. The call returns when it ends, and its result is lost.
+**A lost device isn't removed until `devices.remove` has resolved.** Show it as pending until then.
+If the app closes first, check the device list when it's next online, and remove the device again
+if it's still there. Ending its session doesn't need to wait, so do that at once: see the steps
+under [Remove a device](/docs/e2ee/devices-and-recovery#remove-a-device).
+
+Some results come only once. Keep the promise or task, and show the result when it comes:
+
+- `answer` returns the code. In Go, give `Answer` a context that stays alive.
+- `recovery.enable` may return a phrase. If you drop it, the recovery key can be registered while
+  the only copy of its phrase is lost. If your app makes the phrase with `recovery.create()`, show
+  or save it before you call `register`.
+
+Your app can stop waiting, but a call that has started goes on:
+
+- **TypeScript and Rust**: a timer or `tokio::time::timeout` ends only the wait.
+- **Go**: a deadline on `ctx` ends the wait and drops the late result.
 - **Swift and Kotlin**: cancelling the task doesn't end the wait. Start the call in a task of its
-  own, and don't wait for that task where the user needs to carry on.
+  own, in Kotlin outside the scope you cancel.
 
-Before you make a call again, read the list of devices or recovery keys to see whether the first
-one took effect.
+Before you make a call again:
 
-`answer` returns its code only once. If your app stops waiting for `answer` and drops the result,
-the code is lost: a second call fails with `approval-answered`. Keep the promise or task, and show
-the code when it arrives.
+- **Removal**: read the device list once you're online.
+- **Challenge**: don't challenge the same device again, because that replaces the first challenge.
+  Keep the session and call `session.code()` again.
+- **Recovery key**: `recovery.list()` shows what this device last knew, so a missing key doesn't
+  prove that registration failed. You can register the same phrase again.
 
 ## Sign out
 
