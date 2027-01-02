@@ -127,7 +127,8 @@ has the full list and the reasons.
   recovery key retirement gives it an X-Wing key only if every active device had published, and
   even then it keeps a classical copy that members on older releases seal space keys to.
 - Recovery keys that haven't published receive the account's key under X25519 under `"accept"` and
-  `"unpublished-only"`. A recovery key publishes when it is registered or next used to restore.
+  `"unpublished-only"`. A recovery phrase or passkey publishes when it is registered or next used to
+  restore. A device account's secret also publishes when one of the account's active devices starts.
 - Devices on releases older than post-quantum support can't open X-Wing deliveries. Under
   `"unpublished-only"` or `"refuse"` the server refuses them with `post_quantum_required`, which
   clients show as `update_required`, until they update. Moving back to `"accept"` doesn't let them
@@ -137,7 +138,9 @@ has the full list and the reasons.
   when another device moves the account to a new key, and then re-enrolls as a new device. Until
   then it can read and write rows of spaces whose keys it already holds.
 - `keyCounts()` is a snapshot of each account's public history. A device that enrolls after you
-  read it isn't counted, and the core can't check the private half of an account's history.
+  read it isn't counted, and the core can't check the private half of an account's history. It
+  counts devices, not recovery keys: see
+  [Recovery keys and `"refuse"`](/docs/e2ee/devices-and-recovery#recovery-keys-and-refuse).
 - Apps that pass an explicit list of allowed mechanisms must list the post-quantum ones,
   `jazz.wrap.hpke-xwing` v1 and `jazz.sign.mldsa65-ed25519` v1, or their devices can't use them.
 
