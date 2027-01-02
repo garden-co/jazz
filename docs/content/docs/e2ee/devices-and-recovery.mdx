@@ -297,13 +297,14 @@ These are the TypeScript names. See [Approve a device](/docs/e2ee/devices-and-re
 and [Set up recovery](/docs/e2ee/devices-and-recovery#set-up-recovery) for the native ones.
 
 While the connection is down, these calls can wait, however long that takes, then finish or fail
-once it's back. Some fail at once. Other encryption calls on the same client, such as `devices.list()`, wait behind them.
-Local reads and writes in spaces whose keys the device holds go on.
+once it's back. Some fail at once. Other encryption calls on the same client, such as
+`devices.list()`, wait behind them. Local reads and writes in spaces whose keys the device holds go
+on.
 
-**A lost device isn't removed until `devices.remove` has resolved.** Show it as pending until then.
-If the app closes first, check the device list when it's next online, and remove the device again
-if it's still there. Ending its session doesn't need to wait, so do that at once: see the steps
-under [Remove a device](/docs/e2ee/devices-and-recovery#remove-a-device).
+**Treat a lost device as removed only once `devices.remove` has resolved.** Show it as pending
+until then. If the app closes first, check the device list when it's next online, and remove the
+device again if it's still there. Ending its session doesn't need to wait, so do that at once: see
+the steps under [Remove a device](/docs/e2ee/devices-and-recovery#remove-a-device).
 
 Some results come only once. Keep the promise or task, and show the result when it comes:
 

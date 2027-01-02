@@ -18,10 +18,11 @@ export async function approveWaitingDevice(
 ) {
   signal.throwIfAborted();
   const session = await db.encryption.devices.challenge(deviceId); // only once
+  signal.throwIfAborted();
   let code = await session.code();
   while (code === null) {
-    signal.throwIfAborted();
     await new Promise((resolve) => setTimeout(resolve, 1500));
+    signal.throwIfAborted();
     code = await session.code();
   }
   signal.throwIfAborted();
