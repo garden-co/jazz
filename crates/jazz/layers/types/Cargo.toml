@@ -37,6 +37,8 @@ ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "z
 # Standalone users of the identity types also build for the browser.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
+# For ed25519-dalek 2 and rand 0.8, whose getrandom 0.2 needs its own browser feature.
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 uuid = { version = "1.18.1", features = ["js"] }
 
 [dev-dependencies]
