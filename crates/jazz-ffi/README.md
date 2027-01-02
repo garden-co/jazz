@@ -505,7 +505,7 @@ An answer is ok with its JSON, or not ok with `conflict` (the document's revisio
 (the scope is not of that incarnation) or a message.
 
 Use `encryption_call(op, args_json)` for the runtime operations below. In C, pass `"encryptionCall"` to
-`jazz_call` with `{"op", "args"?}`.
+`jazz_call` with `{"op", "args"?, "call"?}`.
 
 | Operations                                                                                | Purpose                                                                                                                                                                     |
 | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -521,6 +521,33 @@ Use `encryption_call(op, args_json)` for the runtime operations below. In C, pas
 | `prepareSpace`, `retryWithCurrentKey`                                                     | Prepare a space for a write or retry the write with the current key.                                                                                                        |
 | `retryWrite`                                                                              | Wait for the refused write’s space. Returns `"retry"`, `"last"` (one attempt with the current key), or `"stop"`.                                                            |
 | `mergeResolutionMetrics`                                                                  | How saving merged values of encrypted text columns is going on this device: `unresolved`, `oldestUnresolvedMs` (or `null`), `inFlight`, and saved merges by trigger.        |
+
+To limit or cancel a call, pass the ID from `callBegin` as `call` in C, or make the call on a
+`controlled` view over UniFFI. An interrupted call fails with kind `"interrupted"`, reason
+`"timeout"` or `"cancelled"`, and `queued: false`. Most operations run one at a time. One that is
+interrupted while it waits for its turn does nothing. Once it has started, it depends on the
+operation:
+
+| Operation                                                        | An interruption after it started                                                                                               |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `answer`, `challenge`, `completeRemovals`, `discardWaitingWrite` | Doesn't cut it short: the call brings its result, past its limit if need be, because that result can't be had again.           |
+| `keysDeliver`                                                    | Ends the wait. The delivery pass goes on, and can deliver keys.                                                                |
+| `keysRotate`, `keysRecoverRotation`                              | Ends the wait. The rotation goes on: it can commit the new key and deliver it. Rotating again is safe.                         |
+| `remove`, `requestRemoval`, `recoveryRetire`                     | Ends the wait. The change can still commit: look at `devices` or `recoveryList`.                                               |
+| `recoveryRegister`                                               | Ends the wait. The phrase can still become valid for recovery. Registering the same phrase again is safe.                      |
+| `recoveryRestore`                                                | Ends the wait. The device can still recover: ask `ready`. Once it has, restoring again fails with `approval-answered`.         |
+| `resetAccount`                                                   | Ends the wait. The reset can still take effect: ask `ready`.                                                                   |
+| `approve`                                                        | Ends the wait. The device can still be approved: look at `devices`. Once it is, approving again fails, as no approval is open. |
+| `prepareSpace`, `retryWrite`                                     | Ends the wait. These take no turn of their own, so they have started at once: the runtime goes on preparing the space.         |
+| `waitUntilReady`                                                 | Ends the wait. Account startup goes on, as it does without a caller.                                                           |
+| Any other                                                        | Ends the wait. Ask again for the result.                                                                                       |
+
+`reports` is never cut short, with or without a limit, because it empties the queue it answers with.
+
+An interrupted operation that goes on makes later ones wait for their turn, and closing waits up to
+30 s for it, then drops it. A limit is timed on the client's thread: while a private store callback
+keeps that thread, a limit ends no call, of any kind, until the callback returns. A cancel still ends
+the waits in the table, but no other call.
 
 `keysRotate` returns `{"delivered": number}` with the number of deliveries in the
 transaction that commits the new key, up to 100. The runtime delivers the key to the

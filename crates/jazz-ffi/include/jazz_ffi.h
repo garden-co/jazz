@@ -198,7 +198,10 @@ JazzHandle *jazz_open(const char *config_json, char **err);
  *              short before txCommit: a write may be staged already
  *              ("queued": true), and a txCommit would apply it. A read cut
  *              short leaves nothing behind. txRollback (and uploadAbort)
- *              ignore controls, so a clean-up always runs.
+ *              ignore controls, so a clean-up always runs. An
+ *              "encryptionCall" that has started goes on when it is cut
+ *              short, and one whose result can't be had again ("answer",
+ *              "challenge", ...) isn't cut short: see the README.
  *   "cancel"  {"call"} -> null: ends the control's calls' waits now. May
  *              run beside any other call, and on a closed handle.
  *   "callEnd" {"call"} -> null: frees the control (jazz_close frees the
@@ -305,8 +308,9 @@ typedef int (*JazzStoreCallback)(void *ctx, const char *request, char **payload)
  * "environment": the deployment's, default "dev"). store_cb and store_ctx
  * (and the token callback) stay valid, from any thread, until jazz_close
  * returns. The encryption calls go through jazz_call method
- * "encryptionCall" with {"op", "args"?} (see the README). An app that declares encryption
- * opened without a store (jazz_open) is refused.
+ * "encryptionCall" with {"op", "args"?, "call"?} (see the README, also for
+ * what a cut-short operation leaves running). An app that declares
+ * encryption opened without a store (jazz_open) is refused.
  */
 JazzHandle *jazz_open_encrypted(const char *config_json, JazzTokenCallback token_cb,
                                 void *token_ctx, JazzStoreCallback store_cb, void *store_ctx,

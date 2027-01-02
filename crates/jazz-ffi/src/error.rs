@@ -56,7 +56,8 @@ pub enum JazzError {
     /// refusal, if one comes, reaches mutation errors and the next
     /// waitForSync. Also `queued` when it staged a write in a transaction,
     /// which applies if that commits: roll it back. Not queued, it did
-    /// nothing the host must account for.
+    /// nothing the host must account for, unless it was an encryption
+    /// operation: one that had started goes on, and may still take effect.
     #[error("{reason}")]
     Interrupted {
         interruption: String,

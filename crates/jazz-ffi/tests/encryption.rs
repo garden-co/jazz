@@ -48,6 +48,10 @@ struct HostStore {
     saves: Mutex<usize>,
     reads: Mutex<Reads>,
     wipe_during_bulk: AtomicBool,
+    /// While set, a save waits, and with it the client's thread.
+    hold: AtomicBool,
+    /// Whether a save waits now.
+    holding: AtomicBool,
 }
 
 fn answer<T>(answer: Result<T, StoreError>) -> Result<T, PrivateStoreError> {
@@ -107,6 +111,11 @@ impl PrivateStore for HostStore {
         expected: Option<u64>,
     ) -> Result<u64, PrivateStoreError> {
         *self.saves.lock().unwrap() += 1;
+        while self.hold.load(Ordering::SeqCst) {
+            self.holding.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.holding.store(false, Ordering::SeqCst);
         answer(futures::executor::block_on(self.memory.save(
             &scope,
             incarnation,
@@ -1003,6 +1012,348 @@ fn c_call(handle: CHandle, method: &std::ffi::CStr, args: Value) -> Result<Value
         let read = parse(CStr::from_ptr(text).to_str().unwrap());
         jazz_ffi::c_abi::jazz_string_free(text);
         if ok { Ok(read) } else { Err(read) }
+    }
+}
+
+/// While the server is out of Alice's reach, a limit and a cancel each end her
+/// host's wait for a key delivery pass, with the error every other cut-short
+/// call gets.
+///
+/// ```text
+/// alice ──keysDeliver──► waits for the server
+///        limit / cancel ──► interrupted
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_limit_and_a_cancel_end_the_wait_for_key_delivery() {
+    let app = start().await;
+    app.relay.set_unreachable(true);
+    let config = std::ffi::CString::new(app.config()).unwrap();
+    let store = Arc::new(HostStore::default());
+    let (alice, results) = tokio::task::spawn_blocking({
+        let store = Arc::clone(&store);
+        move || {
+            let mut err = std::ptr::null_mut();
+            // SAFETY: valid strings, a store that outlives the handle and a
+            // writable error slot.
+            let alice = CHandle(unsafe {
+                jazz_ffi::c_abi::jazz_open_encrypted(
+                    config.as_ptr(),
+                    None,
+                    std::ptr::null_mut(),
+                    Some(c_store),
+                    Arc::as_ptr(&store) as *mut std::ffi::c_void,
+                    &mut err,
+                )
+            });
+            assert!(!alice.0.is_null());
+            let results = [
+                (json!({ "timeoutMs": 100 }), "timeout"),
+                (json!({}), "cancelled"),
+            ]
+            .map(|(control, reason)| {
+                let call = c_call(alice, c"callBegin", control).unwrap()["call"].clone();
+                let args = json!({ "op": "keysDeliver", "call": call });
+                let (send, answer) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = send.send(c_call(alice, c"encryptionCall", args));
+                });
+                if reason == "cancelled" {
+                    // The wait is on the client's thread before the cancel.
+                    std::thread::sleep(Duration::from_millis(300));
+                    c_call(alice, c"cancel", json!({ "call": call })).unwrap();
+                }
+                let answer = answer.recv_timeout(Duration::from_secs(5));
+                c_call(alice, c"callEnd", json!({ "call": call })).unwrap();
+                (reason, answer)
+            });
+            (alice, results)
+        }
+    })
+    .await
+    .unwrap();
+    // The passes those calls asked for go on, and closing waits for them:
+    // back in reach, they end.
+    app.relay.set_unreachable(false);
+    tokio::task::spawn_blocking(move || {
+        c_call(alice, c"close", json!({})).unwrap();
+        for (reason, answer) in results {
+            let error = answer
+                .unwrap_or_else(|_| panic!("keysDeliver outlasted its {reason}"))
+                .unwrap_err();
+            assert_eq!(error["kind"], "interrupted", "{error}");
+            assert_eq!(error["reason"], reason, "{error}");
+            assert_eq!(error["queued"], false, "{error}");
+        }
+        // SAFETY: every call on the handle has answered.
+        unsafe { jazz_ffi::c_abi::jazz_close(alice.0) };
+    })
+    .await
+    .unwrap();
+    drop(store);
+    app.stop().await;
+}
+
+/// A limit ends only Alice's wait, not what she asked for: the recovery
+/// phrase she registers while the server is out of reach is registered once
+/// it is back, though her host was told the call was interrupted.
+///
+/// ```text
+/// alice ──recoveryRegister (300 ms)──✗ server out of reach ──► interrupted
+/// server back ──► alice's list shows the phrase's root
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_recovery_registration_finishes_in_the_background() {
+    let app = start().await;
+    let config = app.config();
+    let alice = tokio::task::spawn_blocking(move || {
+        let alice =
+            JazzHandle::open_with_store(config, Arc::new(HostStore::default()), None).unwrap();
+        assert_eq!(wait_until_ready(&alice, 30_000).unwrap(), "active");
+        alice
+    })
+    .await
+    .unwrap();
+    app.relay.set_unreachable(true);
+    let (before, answer) = tokio::task::spawn_blocking({
+        let alice = alice.clone();
+        move || {
+            let phrase = alice
+                .encryption_call("recoveryCreate".into(), "{}".into())
+                .unwrap();
+            let before = recovery_roots(&alice);
+            let limited = alice.controlled(jazz_ffi::CallControl::new(Some(300)));
+            let (send, answer) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = send.send(limited.encryption_call("recoveryRegister".into(), phrase));
+            });
+            (before, answer.recv_timeout(Duration::from_secs(5)))
+        }
+    })
+    .await
+    .unwrap();
+    app.relay.set_unreachable(false);
+    tokio::task::spawn_blocking(move || {
+        let answer = answer.expect("recoveryRegister outlasted its limit");
+        assert!(
+            matches!(
+                &answer,
+                Err(JazzError::Interrupted { interruption, queued: false, .. })
+                    if interruption == "timeout"
+            ),
+            "{answer:?}"
+        );
+        // Its turn comes after the registration's: it reads what that wrote.
+        alice.encryption_call("ready".into(), "{}".into()).unwrap();
+        assert_eq!(recovery_roots(&alice), before + 1);
+        alice.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
+    app.stop().await;
+}
+
+/// How many recovery roots the account shows `handle`'s device.
+fn recovery_roots(handle: &JazzHandle) -> usize {
+    let roots = handle.encryption_call("recoveryList".into(), "{}".into());
+    parse(&roots.unwrap()).as_array().unwrap().len()
+}
+
+/// Contract: a limit never costs the caller a result it can't have again.
+/// A device answers one challenge, and another challenge would replace the
+/// one it answered. So either such a call brings its result, past its limit
+/// if need be, or it was cut short before its turn and did nothing: then
+/// the host can make it again.
+///
+/// ```text
+/// laptop ──challenge (limit)──► done ──or──► interrupted, no approval begun
+/// phone ──answer (cancelled)──► interrupted, nothing sent
+/// phone ──answer (limit)──► the code ──or──► interrupted, still to answer
+/// laptop ──approvalCode──► the same code ──approve──► phone is active
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_limit_loses_no_result_that_cannot_be_had_again() {
+    let app = start().await;
+    let slow = app.relay.upload_delay();
+    let mut config = parse(&app.config());
+    config["auth"] = json!({ "bearer": true });
+    tokio::task::spawn_blocking(move || {
+        let open = || {
+            let store = Arc::new(HostStore::default());
+            JazzHandle::open_with_store(config.to_string(), store, Some(Arc::new(AliceSignedIn)))
+                .unwrap()
+        };
+        let laptop = open();
+        assert_eq!(wait_until_ready(&laptop, 30_000).unwrap(), "active");
+        let phone = open();
+        assert_eq!(
+            wait_until_ready(&phone, 30_000).unwrap(),
+            "awaiting-approval"
+        );
+        let id = encrypted(&phone, "deviceId", json!({})).unwrap();
+        let of_phone = json!({ "deviceId": id });
+        // Makes the call, each step of which outlasts its limit, until it
+        // isn't cut short.
+        let insisting = |handle: &JazzHandle, op: &str, args: &Value, did_nothing: &dyn Fn()| {
+            for _ in 0..50 {
+                slow(Duration::from_millis(500));
+                let started = std::time::Instant::now();
+                let limited = handle.controlled(jazz_ffi::CallControl::new(Some(200)));
+                let answer = encrypted(&limited, op, args.clone());
+                let took = started.elapsed();
+                slow(Duration::ZERO);
+                if matches!(answer, Err(JazzError::Interrupted { .. })) {
+                    did_nothing();
+                    continue;
+                }
+                assert!(took > Duration::from_millis(200), "{op} took {took:?}");
+                return answer.unwrap();
+            }
+            panic!("{op} never had its turn within its limit");
+        };
+
+        insisting(&laptop, "challenge", &of_phone, &|| {
+            let none = encrypted(&laptop, "approvalCode", of_phone.clone());
+            assert!(none.is_err(), "the interrupted challenge ran: {none:?}");
+        });
+        let cancelled = jazz_ffi::CallControl::new(None);
+        cancelled.cancel();
+        let refused = encrypted(&phone.controlled(cancelled), "answer", json!({}));
+        assert!(
+            matches!(refused, Err(JazzError::Interrupted { .. })),
+            "{refused:?}"
+        );
+        // One that ran unheard leaves the next refused: already answered.
+        let code = insisting(&phone, "answer", &json!({}), &|| ());
+        let compared = encrypted(&laptop, "approvalCode", of_phone).unwrap();
+        assert_eq!(compared, code);
+        encrypted(&laptop, "approve", json!({ "deviceId": id, "code": code })).unwrap();
+        assert_eq!(encrypted(&phone, "ready", json!({})).unwrap(), "active");
+        for device in [laptop, phone] {
+            device.shutdown().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    app.stop().await;
+}
+
+/// Contract: an operation cut short while it waits for its turn never runs.
+/// Alice registers two recovery phrases, each with a limit. The first is
+/// under way when its limit passes, so it goes on; the second still waits
+/// behind it, so its phrase never becomes valid.
+///
+/// ```text
+/// alice ──register first (limit)──► interrupted, goes on ──► registered
+///       ──register second (limit)──► waits behind it ──► interrupted ✗
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operation_cut_short_before_its_turn_never_runs() {
+    let app = start().await;
+    let slow = app.relay.upload_delay();
+    let config = app.config();
+    tokio::task::spawn_blocking(move || {
+        let alice =
+            JazzHandle::open_with_store(config, Arc::new(HostStore::default()), None).unwrap();
+        assert_eq!(wait_until_ready(&alice, 30_000).unwrap(), "active");
+        let before = recovery_roots(&alice);
+        let phrases = [(); 2].map(|()| encrypted(&alice, "recoveryCreate", json!({})).unwrap());
+        // The first registration's first step takes longer than both limits.
+        slow(Duration::from_millis(1500));
+        for phrase in phrases {
+            let limited = alice.controlled(jazz_ffi::CallControl::new(Some(300)));
+            let answer = encrypted(&limited, "recoveryRegister", phrase);
+            assert!(
+                matches!(answer, Err(JazzError::Interrupted { .. })),
+                "{answer:?}"
+            );
+        }
+        slow(Duration::ZERO);
+        // Its turn comes after both of theirs.
+        encrypted(&alice, "ready", json!({})).unwrap();
+        assert_eq!(recovery_roots(&alice), before + 1);
+        alice.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
+    app.stop().await;
+}
+
+/// Contract: a limit and a cancel end Alice's `waitUntilReady` while the
+/// server is out of reach, and a cancel ends it even while her private store
+/// keeps the client's thread, as it ends the other encryption calls. (A
+/// limit is timed on that thread: it then ends no call until the store
+/// answers.)
+///
+/// ```text
+/// server out of reach: waitUntilReady ── limit / cancel ──► interrupted
+/// store holds a save:  waitUntilReady ── cancel ──► interrupted
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_limit_and_a_cancel_end_wait_until_ready() {
+    let app = start().await;
+    app.relay.set_unreachable(true);
+    let config = app.config();
+    let store = Arc::new(HostStore::default());
+    /// How a wait ends whose control has `timeout_ms`, or is cancelled.
+    fn cut_short(alice: &Arc<JazzHandle>, timeout_ms: Option<u64>) -> String {
+        let control = jazz_ffi::CallControl::new(timeout_ms);
+        let waiting = alice.controlled(control.clone());
+        let (send, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(wait_until_ready(&waiting, 30_000));
+        });
+        if timeout_ms.is_none() {
+            // The wait has begun before the cancel.
+            std::thread::sleep(Duration::from_millis(200));
+            control.cancel();
+        }
+        match answer.recv_timeout(Duration::from_secs(5)) {
+            Ok(Err(JazzError::Interrupted { interruption, .. })) => interruption,
+            other => panic!("waitUntilReady was not cut short: {other:?}"),
+        }
+    }
+    let alice = tokio::task::spawn_blocking({
+        let store = Arc::clone(&store);
+        move || {
+            let alice = JazzHandle::open_with_store(config, store, None).unwrap();
+            assert_eq!(cut_short(&alice, Some(200)), "timeout");
+            assert_eq!(cut_short(&alice, None), "cancelled");
+            alice
+        }
+    })
+    .await
+    .unwrap();
+    // Back in reach, founding the account saves to the store.
+    store.hold.store(true, Ordering::SeqCst);
+    app.relay.set_unreachable(false);
+    tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        while !store.holding.load(Ordering::SeqCst) {
+            assert!(started.elapsed() < Duration::from_secs(30), "nothing saved");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ended =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cut_short(&alice, None)));
+        store.hold.store(false, Ordering::SeqCst);
+        assert_eq!(ended.unwrap(), "cancelled");
+        alice.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
+    app.stop().await;
+}
+
+fn encrypted(handle: &JazzHandle, op: &str, args: Value) -> Result<Value, JazzError> {
+    let answer = handle.encryption_call(op.into(), args.to_string())?;
+    Ok(parse(&answer))
+}
+
+/// Signs Alice in on each of her devices.
+struct AliceSignedIn;
+
+impl jazz_ffi::TokenProvider for AliceSignedIn {
+    fn token(&self, _reason: String) -> Result<Option<String>, JazzError> {
+        Ok(Some("token-alice".to_owned()))
     }
 }
 

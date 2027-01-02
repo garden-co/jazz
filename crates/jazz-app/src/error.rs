@@ -133,7 +133,9 @@ pub enum Error {
 
     /// A call made through [`crate::Jazz::controlled`] was cut short by its
     /// [`crate::CallControl`]: cancelled or timed out before it started (it
-    /// did nothing), or while it waited with nothing written.
+    /// did nothing), or while it waited with nothing written. An operation
+    /// of [`crate::Encryption::call`] that had started goes on, and may
+    /// still take effect.
     #[error("the call was interrupted ({reason})")]
     Interrupted { reason: crate::Interruption },
 
