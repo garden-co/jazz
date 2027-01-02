@@ -671,11 +671,15 @@ async fn a_backend_relays_and_serves_but_cannot_write_an_encrypted_column() {
     let selecting = app
         .backend
         .with_client(|client| async move {
-            Ok(client.query(Query::from("tasks"), ReadTier::Remote).await?)
+            let query = Query::from("tasks").select(["title"]);
+            Ok(client.query(query, ReadTier::Remote).await?)
         })
         .await;
     let error = selecting.expect_err("selecting an encrypted column is refused");
-    assert!(error.to_string().contains("title"), "{error}");
+    assert!(
+        error.to_string().contains("an encrypted column selected"),
+        "{error}"
+    );
     let seen = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let rows = app
