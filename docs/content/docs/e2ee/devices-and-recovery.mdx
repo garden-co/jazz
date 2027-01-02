@@ -40,8 +40,12 @@ match.
 </include>
 
 `confirmMatchingCodes` is your own prompt. Show the code on the trusted device and ask the user
-whether the new device shows the same one. A wrong code approves nothing. The new device learns of
-a challenge within about 30 seconds.
+whether the new device shows the same one. A wrong code approves nothing.
+
+The new device learns of a challenge within about 30 seconds. Until it has answered,
+`session.code()` returns `null`, so the sample keeps asking. Abort `signal` only to give up on the
+approval. Calling `approveWaitingDevice` again makes a new challenge, and a device that has already
+answered one answers no other.
 
 The Swift, Kotlin and Go clients have the same calls on their encryption handle: `devices`,
 `challenge`, `answer`, `approvalCode`, `approve` and `removeDevice`, with a capital first letter in
@@ -69,7 +73,7 @@ On a new device, the user signs in and recovers with the passkey or the phrase:
   ../examples/docs/e2ee-ts/src/devices.ts#e2ee-recovery-restore-ts
 </include>
 
-Outside the browser, use a phrase:
+Outside the browser, use a phrase. Show it until the user has saved it, and only then register it:
 
 <include cwd lang="ts">
   ../examples/docs/e2ee-ts/src/devices.ts#e2ee-recovery-phrase-ts
