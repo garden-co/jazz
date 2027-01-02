@@ -9,21 +9,25 @@ export function answerChallenges(db: Db, show: (code: string) => void) {
   });
 }
 
-// On a trusted device: waits until the new device has answered, or `signal` stops it.
+// On a trusted device, for a waiting device the user picked from `devices.list()`.
 export async function approveWaitingDevice(
   db: Db,
-  confirmMatchingCodes: (code: string) => Promise<boolean>,
+  deviceId: string,
+  confirmMatchingCodes: (code: string, signal: AbortSignal) => Promise<boolean>,
   signal: AbortSignal,
 ) {
-  const waiting = (await db.encryption.devices.list()).filter((d) => d.status === "waiting");
-  const session = await db.encryption.devices.challenge(waiting[0].id); // only once
+  signal.throwIfAborted();
+  const session = await db.encryption.devices.challenge(deviceId); // only once
   let code = await session.code();
-  while (code === null && !signal.aborted) {
+  while (code === null) {
+    signal.throwIfAborted();
     await new Promise((resolve) => setTimeout(resolve, 1500));
     code = await session.code();
   }
-  if (code === null || signal.aborted) return;
-  if (await confirmMatchingCodes(code)) await session.approve(code);
+  signal.throwIfAborted();
+  const confirmed = await confirmMatchingCodes(code, signal);
+  signal.throwIfAborted();
+  if (confirmed) await session.approve(code);
 }
 // #endregion e2ee-approve-device-ts
 
@@ -51,7 +55,7 @@ export async function registerRecoveryPhrase(
   showUntilSaved: (phrase: string) => Promise<void>,
 ) {
   const phrase = db.encryption.recovery.create(); // registers nothing
-  await showUntilSaved(phrase);
+  await showUntilSaved(phrase); // rejects if the user closes it without saving
   await db.encryption.recovery.register(phrase); // on an approved device
 }
 

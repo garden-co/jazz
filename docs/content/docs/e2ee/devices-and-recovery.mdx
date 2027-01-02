@@ -39,8 +39,10 @@ match.
   ../examples/docs/e2ee-ts/src/devices.ts#e2ee-approve-device-ts
 </include>
 
+Let the user pick the device from those that `devices.list()` shows as `"waiting"`.
 `confirmMatchingCodes` is your own prompt. Show the code on the trusted device and ask the user
-whether the new device shows the same one. A wrong code approves nothing.
+whether the new device shows the same one. Close the prompt when `signal` aborts. A wrong code
+approves nothing.
 
 The new device learns of a challenge within about 30 seconds. Until it has answered,
 `session.code()` returns `null`, so the sample keeps asking. Abort `signal` only to give up on the
@@ -73,7 +75,8 @@ On a new device, the user signs in and recovers with the passkey or the phrase:
   ../examples/docs/e2ee-ts/src/devices.ts#e2ee-recovery-restore-ts
 </include>
 
-Outside the browser, use a phrase. Show it until the user has saved it, and only then register it:
+Outside the browser, use a phrase. Show it until the user has saved it, and only then register it.
+If registering fails, the user keeps the phrase and you can register the same one again:
 
 <include cwd lang="ts">
   ../examples/docs/e2ee-ts/src/devices.ts#e2ee-recovery-phrase-ts
@@ -293,8 +296,8 @@ These calls change the account on the server:
 These are the TypeScript names. See [Approve a device](/docs/e2ee/devices-and-recovery#approve-a-device)
 and [Set up recovery](/docs/e2ee/devices-and-recovery#set-up-recovery) for the native ones.
 
-While the connection is down, these calls wait, however long that takes, then finish or fail once
-it's back. Other encryption calls on the same client, such as `devices.list()`, wait behind them.
+While the connection is down, these calls can wait, however long that takes, then finish or fail
+once it's back. Some fail at once. Other encryption calls on the same client, such as `devices.list()`, wait behind them.
 Local reads and writes in spaces whose keys the device holds go on.
 
 **A lost device isn't removed until `devices.remove` has resolved.** Show it as pending until then.
