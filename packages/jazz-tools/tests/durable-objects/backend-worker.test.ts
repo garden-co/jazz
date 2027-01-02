@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createJazzClient } from "../../src/backend/index.js";
 import { createTestAccountManager } from "../../src/runtime/testing/account-fixtures.js";
@@ -86,6 +87,75 @@ describe.skipIf(!hostBuilt && !process.env.CI)("createJazz in a Cloudflare Worke
       expect(target.requests).toEqual([]);
     },
   );
+
+  // workerd refuses `fetch` with `redirect: "error"`, so a key lookup that
+  // used it never reached the provider.
+  describe("signs in with a provider's published keys", () => {
+    const AUDIENCE = "https://app.example.test";
+
+    /** An OIDC provider on loopback, and a token of its workload "ci". */
+    async function provider(answer?: (path: string) => Response | undefined, tokenIssuer?: string) {
+      const { publicKey, privateKey } = await generateKeyPair("ES256");
+      const jwk = { ...(await exportJWK(publicKey)), kid: "k1", alg: "ES256" };
+      const server = await discoveryServer(
+        (path) =>
+          answer?.(path) ??
+          Response.json(
+            path === "/jwks"
+              ? { keys: [jwk] }
+              : { issuer: server.url, jwks_uri: `${server.url}/jwks` },
+          ),
+      );
+      const token = await new SignJWT({})
+        .setProtectedHeader({ alg: "ES256", kid: "k1" })
+        .setIssuer(tokenIssuer ?? server.url)
+        .setSubject("ci")
+        .setAudience(AUDIENCE)
+        .setIssuedAt()
+        .setExpirationTime("5m")
+        .sign(privateKey);
+      return { ...server, token };
+    }
+
+    async function signIn(bindings: Record<string, string>, token: string) {
+      const { url } = await worker(undefined, bindings);
+      const appId = await (await fetch(`${url}/app-id`)).text();
+      return fetch(`${url}/jazz/apps/${appId}/accounts/backend-sign-in`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+      });
+    }
+
+    it("trustWorkload admits the workload", async () => {
+      const issuer = await provider();
+      const response = await signIn({ TEST_WORKLOAD_ISSUER: issuer.url }, issuer.token);
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(issuer.requests).toEqual(["/.well-known/openid-configuration", "/jwks"]);
+    });
+
+    it("fromJWT admits the user", async () => {
+      const issuer = await provider(undefined, "https://idp.example");
+      const response = await signIn({ TEST_JWKS_URL: `${issuer.url}/jwks` }, issuer.token);
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(issuer.requests).toEqual(["/jwks"]);
+    });
+
+    it.each(["trustWorkload", "fromJWT"])("%s never follows a redirect", async (trust) => {
+      const target = await discoveryServer(() => Response.json({}));
+      const workload = trust === "trustWorkload";
+      const issuer = await provider(
+        () => Response.redirect(`${target.url}/elsewhere`, 302),
+        workload ? undefined : "https://idp.example",
+      );
+      const response = await signIn(
+        workload ? { TEST_WORKLOAD_ISSUER: issuer.url } : { TEST_JWKS_URL: `${issuer.url}/jwks` },
+        issuer.token,
+      );
+      expect(response.status).toBe(503);
+      expect(issuer.requests.length).toBeGreaterThan(0);
+      expect(target.requests).toEqual([]);
+    });
+  });
 
   it("keeps the app's data across a restart", async () => {
     const persist = await mkdtemp(join(tmpdir(), "jazz-do-backend-"));
@@ -203,11 +273,11 @@ describe.skipIf(!hostBuilt && !process.env.CI)("createJazz in a Cloudflare Worke
   });
 });
 
-async function discoveryServer(reply: () => Response) {
+async function discoveryServer(reply: (path: string) => Response) {
   const requests: string[] = [];
   const server = createServer(async (req, res) => {
     requests.push(req.url!);
-    const response = reply();
+    const response = reply(req.url!);
     res.writeHead(response.status, Object.fromEntries(response.headers));
     res.end(await response.text());
   });

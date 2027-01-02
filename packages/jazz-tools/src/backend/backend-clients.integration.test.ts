@@ -48,6 +48,9 @@ let sign: (
 ) => Promise<string>;
 /** When set, the issuer's key set answers 500 (an outage). */
 let keysDown = false;
+/** When set, the issuer's discovery redirects to `/moved`, which would answer. */
+let discoveryMoved = false;
+let movedAsked = 0;
 let otherKeySign: (claims: JWTPayload) => Promise<string>;
 let issuerServer: Server;
 beforeAll(async () => {
@@ -56,7 +59,10 @@ beforeAll(async () => {
   const jwk = { ...(await exportJWK(publicKey)), kid: "k1", alg: "ES256", use: "sig" };
   issuerServer = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
-    if (req.url === "/.well-known/openid-configuration") {
+    if (req.url === "/.well-known/openid-configuration" && discoveryMoved) {
+      res.writeHead(302, { location: "/moved" }).end();
+    } else if (req.url === "/.well-known/openid-configuration" || req.url === "/moved") {
+      if (req.url === "/moved") movedAsked++;
       res.end(JSON.stringify({ issuer, jwks_uri: `${issuer}/jwks` }));
     } else if (req.url === "/jwks" && keysDown) {
       res.statusCode = 500;
@@ -763,6 +769,22 @@ describe("trusted backend clients", () => {
       headers: { authorization: `Bearer ${await sign({ sub: "ops" })}` },
     });
     expect(response.status).toBe(503);
+  });
+
+  it("never follows a redirect of the issuer's discovery: that is a 503 too", async () => {
+    const { appId, origin } = await appWith([
+      trustWorkload({ issuer, audience: AUDIENCE, claims: { sub: "ops" }, as: "backend" }),
+    ]);
+    discoveryMoved = true;
+    cleanups.push(async () => {
+      discoveryMoved = false;
+    });
+    const response = await fetch(`${origin}/jazz/apps/${appId}/backend/admit`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${await sign({ sub: "ops" })}` },
+    });
+    expect(response.status).toBe(503);
+    expect(movedAsked).toBe(0);
   });
 
   it("can't sync as a backend without its token", async () => {

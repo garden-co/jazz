@@ -1,4 +1,6 @@
 import { createHmac } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { fromJWT } from "./from-jwt.js";
@@ -79,6 +81,32 @@ describe("fromJWT", () => {
       claims: { role: "admin", permissions: ["posts:write"], org_id: "org_1" },
       expiresAt: expect.any(Number),
     });
+  });
+
+  it("never follows a redirect of the key URL: the provider counts as unavailable", async () => {
+    const asked: string[] = [];
+    const server = createServer((req, res) => {
+      asked.push(req.url!);
+      if (req.url === "/jwks") res.writeHead(302, { location: "/elsewhere" }).end();
+      else res.end(JSON.stringify({ keys: [jwk] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const authenticate = fromJWT({
+        jwksUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/jwks`,
+        issuer: ISSUER,
+        audience: AUDIENCE,
+      });
+      const error = await authenticate(request(await sign({}))).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(isAuthenticationUnavailableError(error)).toBe(true);
+      expect(new Set(asked)).toEqual(new Set(["/jwks"]));
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 
   it("says the token holds until its exp plus the clock tolerance it accepts", async () => {
