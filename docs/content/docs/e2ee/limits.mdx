@@ -154,3 +154,11 @@ has the full list and the reasons.
   `encryption.reports()` (`take_reports()` in Rust).
 - The session APIs don't take a private store, so open an encrypted app with a client. In Rust,
   use `Jazz::open`. `JazzSession::open` returns `Error::EncryptedSessionUnsupported`.
+- A Rust or Go [backend client](/docs/setup/backend-client) holds no keys, so its rows come back
+  without their encrypted columns, as in TypeScript. The generated row types still have a field for
+  each one, as there's no `keyless(app)` in these languages:
+  - In Rust, reading a whole generated row fails with `no column`. Select the plain columns.
+  - In Go, the field of a required encrypted column reads as its zero value, such as `""`, which looks
+    like a real value. The field of an optional one is `nil`.
+  - In Swift and Kotlin this can't happen: their packages only open clients for your app's users, not
+    backend clients.

@@ -671,11 +671,15 @@ async fn a_backend_relays_and_serves_but_cannot_write_an_encrypted_column() {
     let selecting = app
         .backend
         .with_client(|client| async move {
-            Ok(client.query(Query::from("tasks"), ReadTier::Remote).await?)
+            let query = Query::from("tasks").select(["title"]);
+            Ok(client.query(query, ReadTier::Remote).await?)
         })
         .await;
     let error = selecting.expect_err("selecting an encrypted column is refused");
-    assert!(error.to_string().contains("title"), "{error}");
+    assert!(
+        error.to_string().contains("an encrypted column selected"),
+        "{error}"
+    );
     let seen = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let rows = app
@@ -731,6 +735,225 @@ async fn a_backend_relays_and_serves_but_cannot_write_an_encrypted_column() {
         app.backend.encryption().ready(Duration::from_secs(1)).await,
         "keyless",
     );
+
+    alice.shutdown().await.unwrap();
+    app.stop().await;
+}
+
+/// Contract: a backend reads a table that has an encrypted column without
+/// naming columns. Its rows come back without that column and its equality
+/// token, as TypeScript's do, whether it reads all of them, filters, pages,
+/// includes a plain table or subscribes. What a backend can't have is
+/// refused by name: the encrypted column or its token selected, the column
+/// filtered on, and the table's rows nested in another's.
+///
+/// ```text
+/// alice ──encrypted tasks──► server ──► backend (keyless)
+///                                        ├ reads tasks: projectId, label ✓
+///                                        ├ subscribes, sees alice's next one
+///                                        │ and her change to it ✓
+///                                        ├ selects or filters on title ✗
+///                                        └ reads projects with their tasks ✗
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backend_reads_an_encrypted_table_without_its_encrypted_column() {
+    use jazz_app_support::jazz::query::{ArraySubquery, OrderDirection, col, eq, lit};
+    use jazz_app_support::jazz::tools::{QueryResultField, SubscriptionStreamItem};
+
+    async fn labelled(alice: &Jazz, project: &str, label: &str) {
+        let cells = HashMap::from([
+            ("projectId".to_owned(), uuid(project)),
+            ("title".to_owned(), text("PLAINTEXT-ONLY-ALICE-KNOWS")),
+            ("label".to_owned(), text(label)),
+        ]);
+        alice
+            .with_client(move |client| async move {
+                let (_, _, written) = jazz_app_support::with_key_wait(&client, || {
+                    client.insert("tasks", cells.clone())
+                })
+                .await?;
+                client
+                    .wait_for_transaction(
+                        written.unwrap(),
+                        jazz_app_support::DurabilityTier::GlobalServer,
+                    )
+                    .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    let task = |project: &str, label: &str| {
+        [("projectId", uuid(project)), ("label", text(label))].map(|(name, value)| {
+            QueryResultField {
+                name: name.to_owned(),
+                value,
+            }
+        })
+    };
+
+    // The fixture's permissions, and members may change a task.
+    let mut permissions: serde_json::Value =
+        serde_json::from_slice(include_bytes!("fixtures/encrypted/jazz.permissions.json")).unwrap();
+    permissions["tables"]["tasks"]["update"] = "allowedTo.read(project)".into();
+    let app = App::start_with(backend_files().with_permissions(permissions.to_string())).await;
+    let alice = app.device().await;
+    ready(&alice).await;
+    let (plans, other) = (
+        make_project(&alice, "plans").await,
+        make_project(&alice, "other").await,
+    );
+    labelled(&alice, &plans, "a").await;
+    labelled(&alice, &plans, "b").await;
+    labelled(&alice, &other, "c").await;
+
+    let read = async |query: Query| {
+        app.backend
+            .with_client(
+                move |client| async move { Ok(client.query(query, ReadTier::Remote).await?) },
+            )
+            .await
+    };
+    let tasks = || Query::from("tasks").order_by("label", OrderDirection::Asc);
+    let of_plans = || {
+        let project = jazz_app_support::jazz::records::Value::Uuid(plans.parse().unwrap());
+        tasks().filter(eq(col("projectId"), lit(project)))
+    };
+    for (query, expected) in [
+        (
+            tasks(),
+            vec![task(&plans, "a"), task(&plans, "b"), task(&other, "c")],
+        ),
+        (of_plans(), vec![task(&plans, "a"), task(&plans, "b")]),
+        (tasks().limit(1), vec![task(&plans, "a")]),
+        (tasks().limit(1).offset(2), vec![task(&other, "c")]),
+    ] {
+        let shown = format!("{query:?}");
+        let rows = read(query).await.unwrap();
+        let fields: Vec<_> = rows.iter().map(|row| row.fields.as_slice()).collect();
+        assert_eq!(fields, expected, "{shown}");
+    }
+    // `project` is empty, as this backend acts as a user who is not in
+    // alice's project (the C ABI's test reads one).
+    let project = ArraySubquery::new("project", "projects", "id", "tasks.projectId");
+    let rows = read(tasks().limit(1).array_subquery(project))
+        .await
+        .unwrap();
+    let names: Vec<_> = rows[0].fields.iter().map(|field| &*field.name).collect();
+    assert_eq!(names, ["projectId", "label", "project"]);
+
+    // What it can't have is refused, naming the pattern.
+    let nested = ArraySubquery::new("tasks", "tasks", "projectId", "projects.id");
+    for (query, named) in [
+        (
+            Query::from("tasks").select(["title"]),
+            "an encrypted column selected",
+        ),
+        (
+            Query::from("tasks").select(["__e2ee_eq_title"]),
+            "__e2ee_eq_title",
+        ),
+        (
+            Query::from("tasks").filter(eq(col("title"), lit("PLAINTEXT-ONLY-ALICE-KNOWS"))),
+            "an encrypted column filtered on a backend",
+        ),
+        (
+            Query::from("projects").array_subquery(nested),
+            "encrypted table `tasks`",
+        ),
+    ] {
+        let error = read(query).await.expect_err("a refused read").to_string();
+        assert!(error.contains(named), "{error}");
+    }
+
+    // Live: the rows there are, the next one alice adds, then her change.
+    let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    app.backend
+        .with_client(move |client| async move {
+            let mut live = client.subscribe(tasks()).await?;
+            tokio::task::spawn_local(async move {
+                while let Some(item) = live.next().await {
+                    let SubscriptionStreamItem::Delta(delta) = item else {
+                        panic!("the subscription was refused: {item:?}");
+                    };
+                    let added = delta.added.into_iter().map(|added| added.row);
+                    let updated = delta.updated.into_iter().filter_map(|updated| updated.row);
+                    for row in added.chain(updated) {
+                        let _ = sent.send(row.fields);
+                    }
+                }
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(30), seen.recv())
+            .await
+            .expect("the live query delivers")
+            .expect("the live query goes on")
+    };
+    for expected in [task(&plans, "a"), task(&plans, "b"), task(&other, "c")] {
+        assert_eq!(next().await, expected);
+    }
+    labelled(&alice, &other, "d").await;
+    assert_eq!(next().await, task(&other, "d"));
+    alice
+        .with_client(move |client| async move {
+            let of_d = Query::from("tasks").filter(eq(col("label"), lit("d")));
+            let id = client.query(of_d, ReadTier::LocalFirst).await?[0]
+                .key
+                .row_id();
+            let changed = [("title", "CHANGED-BY-ALICE"), ("label", "e")];
+            let changed = changed.map(|(name, value)| (name.to_owned(), text(value)));
+            client.update("tasks", id.unwrap(), changed.to_vec())?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(next().await, task(&other, "e"));
+
+    alice.shutdown().await.unwrap();
+    app.stop().await;
+}
+
+/// Contract: a backend's read leaves out every column whose name has the
+/// prefix of an equality token, also a plain one that no encrypted column
+/// declares as its token. Alice reads that column of her task; the backend
+/// reads the task without it, and is not refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backend_reads_past_a_plain_column_named_like_a_token() {
+    let files = omitted_columns::app();
+    let app = App::start_with(AppFiles::new(
+        files.app.clone(),
+        Some(files.permissions.into_bytes()),
+    ))
+    .await;
+    let alice = app.device_with(AppFiles::new(files.app, None)).await;
+    ready(&alice).await;
+    let project = make_project(&alice, "plans").await;
+    add_task(&alice, &project, "for members").await.unwrap();
+
+    let read = async |jazz: &Jazz| {
+        let rows = jazz
+            .with_client(|client| async move {
+                Ok(client.query(Query::from("tasks"), ReadTier::Remote).await?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        rows[0]
+            .fields
+            .iter()
+            .map(|field| field.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        read(&alice)
+            .await
+            .contains(&"__e2ee_eq_privateNote".to_owned())
+    );
+    assert_eq!(read(&app.backend).await, ["projectId", "label"]);
 
     alice.shutdown().await.unwrap();
     app.stop().await;

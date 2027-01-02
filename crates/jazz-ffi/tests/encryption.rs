@@ -1470,3 +1470,166 @@ async fn a_disconnected_host_app_creates_a_space_and_writes_to_it() {
     app.stop().await;
     result.unwrap();
 }
+
+/// Contract: a backend client opened through the C ABI (`jazz_open_user`
+/// with a credential) holds no keys, and reads an encrypted table as rows
+/// without the encrypted column or its equality token: with `all`, `one`, a
+/// filter, a cursor, an include of a plain table, and live, alice's change
+/// of a row included. Selecting the column or filtering on it is refused.
+///
+/// ```text
+/// alice ──encrypted tasks──► server ──► machine (keyless)
+///                                        ├ all, one, subscribe: no title ✓
+///                                        └ selects or filters on title ✗
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_c_backend_reads_an_encrypted_table_without_its_encrypted_column() {
+    use std::ffi::{CStr, CString, c_char, c_void};
+
+    unsafe extern "C" fn machine(_: *mut c_void, _: *const c_char, token: *mut *mut c_char) -> i32 {
+        // SAFETY: the slot is writable; `strdup` makes the string jazz frees.
+        unsafe { *token = strdup(c"machine-trusted".as_ptr()) };
+        0
+    }
+    type Events = std::sync::mpsc::Sender<(String, Value)>;
+    unsafe extern "C" fn event(ctx: *mut c_void, kind: *const c_char, json: *const c_char) {
+        // SAFETY: the test passes a live sender, and the strings are
+        // NUL-terminated.
+        let (events, kind, json) = unsafe {
+            (
+                &*(ctx as *const Events),
+                CStr::from_ptr(kind).to_str().unwrap(),
+                CStr::from_ptr(json).to_str().unwrap(),
+            )
+        };
+        let _ = events.send((kind.to_owned(), parse(json)));
+    }
+
+    // The fixture's permissions, and members may change a task.
+    let permissions = std::fs::read_to_string(format!("{DIR}/jazz.permissions.json")).unwrap();
+    let mut permissions = parse(&permissions);
+    permissions["tables"]["tasks"]["update"] = json!("allowedTo.read(project)");
+    let permissions = permissions.to_string();
+    let files = jazz_app_support::AppFiles::read(DIR).unwrap();
+    let app = App::start_with(files.with_permissions(permissions.clone())).await;
+    let device = app.config();
+    let mut config = parse(&device);
+    config["auth"] = json!({ "credential": true });
+    config["permissions"] = json!(permissions);
+    config.as_object_mut().unwrap().remove("environment");
+    let config = CString::new(config.to_string()).unwrap();
+    tokio::task::spawn_blocking(move || {
+        let alice =
+            JazzHandle::open_with_store(device, Arc::new(HostStore::default()), None).unwrap();
+        wait_until_ready(&alice, 30_000).unwrap();
+        let account = alice.account().unwrap().unwrap();
+        let (project, _) = make_project(&alice, &account);
+        let add = |label: &str| {
+            let row = json!({ "projectId": project, "title": "ALICE-ONLY", "label": label });
+            let row = alice.insert_at("tasks".into(), row.to_string(), "global".into());
+            let id = parse(&row.unwrap())["id"].clone();
+            json!({ "id": id, "projectId": project, "label": label })
+        };
+        let (first, second) = (add("a"), add("b"));
+
+        let mut err = std::ptr::null_mut();
+        // SAFETY: valid strings, a callback without a context and a writable
+        // error slot.
+        let backend = CHandle(unsafe {
+            jazz_ffi::c_abi::jazz_open_user(
+                config.as_ptr(),
+                Some(machine),
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        });
+        assert!(!backend.0.is_null(), "{:?}", unsafe { CStr::from_ptr(err) });
+        let order = json!([{ "column": "label" }]);
+        let read = |method: &CStr, query: Value| {
+            c_call(backend, method, json!({ "query": query, "tier": "remote" }))
+        };
+        let tasks = json!({ "table": "tasks", "orderBy": order });
+        assert_eq!(read(c"all", tasks.clone()), Ok(json!([first, second])));
+        assert_eq!(read(c"one", tasks.clone()), Ok(first.clone()));
+        let with = |key: &str, value: Value| {
+            let mut query = tasks.clone();
+            query[key] = value;
+            query
+        };
+        let second_only = json!([{ "column": "label", "op": "eq", "value": "b" }]);
+        assert_eq!(
+            read(c"all", with("where", second_only)),
+            Ok(json!([second]))
+        );
+        // A page goes on from a row a read returned.
+        assert_eq!(
+            read(c"all", with("cursor", first.clone())),
+            Ok(json!([second]))
+        );
+        let included = read(c"one", with("include", json!([{ "relation": "project" }]))).unwrap();
+        assert_eq!(included["project"]["id"], json!(project), "{included}");
+        assert_eq!(included.get("title"), None, "{included}");
+        // Without keys the column has its stored type, bytes: a filter's
+        // value is base64.
+        let by_title = json!([{ "column": "title", "op": "eq", "value": "QUxJQ0U=" }]);
+        for (query, named) in [
+            (
+                with("select", json!(["title"])),
+                "an encrypted column selected",
+            ),
+            (with("where", by_title), "an encrypted column filtered"),
+        ] {
+            let refused = read(c"all", query).unwrap_err();
+            let message = refused["message"].as_str().unwrap();
+            assert!(message.contains(named), "{refused}");
+        }
+
+        let (events, seen) = std::sync::mpsc::channel();
+        let events: Box<Events> = Box::new(events);
+        // SAFETY: a live handle, a valid string, and a context that outlives
+        // the subscription.
+        let live = unsafe {
+            jazz_ffi::c_abi::jazz_subscribe(
+                backend.0,
+                CString::new(tasks.to_string()).unwrap().as_ptr(),
+                Some(event),
+                &*events as *const Events as *mut c_void,
+                &mut err,
+            )
+        };
+        assert!(!live.is_null(), "{:?}", unsafe { CStr::from_ptr(err) });
+        let mut rows = Vec::new();
+        let mut until = |count: usize| {
+            while rows.len() < count {
+                let (kind, delta) = seen.recv_timeout(Duration::from_secs(30)).unwrap();
+                assert_eq!(kind, "delta", "{delta}");
+                let added = delta["added"].as_array().unwrap();
+                for row in added.iter().chain(delta["updated"].as_array().unwrap()) {
+                    let mut row = row.clone();
+                    row.as_object_mut().unwrap().remove("$key");
+                    rows.push(row);
+                }
+            }
+            rows.clone()
+        };
+        assert_eq!(until(2), [first.clone(), second.clone()]);
+        let third = add("c");
+        assert_eq!(until(3), [first, second, third.clone()]);
+        let id = third["id"].as_str().unwrap().to_owned();
+        let change = json!({ "title": "CHANGED-BY-ALICE", "label": "d" });
+        alice
+            .update("tasks".into(), id.clone(), change.to_string())
+            .unwrap();
+        let changed = json!({ "id": id, "projectId": project, "label": "d" });
+        assert_eq!(until(4)[3], changed);
+        // SAFETY: nothing else uses the subscription or the handle.
+        unsafe {
+            jazz_ffi::c_abi::jazz_unsubscribe(live);
+            jazz_ffi::c_abi::jazz_close(backend.0);
+        }
+        alice.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
+    app.stop().await;
+}
