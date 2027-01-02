@@ -7,7 +7,9 @@ import {
   acceptDeviceAccounts,
   createJazz,
   createJazzClient,
+  fromJWT,
   remote,
+  trustWorkload,
   type Jazz,
 } from "jazz-tools/backend";
 import {
@@ -32,9 +34,16 @@ interface Env {
   TEST_REMOTE_APP_ID?: string;
   /** Test switch: `authenticate` lets no one in. */
   TEST_REFUSE_ALL?: string;
+  /** Test switch: trust this OIDC issuer's workload "ci" as a user. */
+  TEST_WORKLOAD_ISSUER?: string;
+  /** Test switch: `authenticate` verifies JWTs with the keys at this URL. */
+  TEST_JWKS_URL?: string;
   /** Test switch: the Worker refuses socket upgrades, as some networks do. */
   TEST_REFUSE_UPGRADES?: string;
 }
+
+const TEST_ISSUER = "https://idp.example";
+const TEST_AUDIENCE = "https://app.example.test";
 
 const permissions = { format: 1, tables: { todos: { read: "true", insert: "true" } } };
 
@@ -61,7 +70,19 @@ function make(env: Env): JazzBackendApp {
         ? remote({ url: env.TEST_CORE_URL, appId: env.TEST_REMOTE_APP_ID, secret })
         : durableObjects({ url: env.TEST_CORE_URL, secret })
       : durableObjects({ binding: env.JAZZ, secret }),
-    authenticate: (request) => (env.TEST_REFUSE_ALL ? null : acceptDeviceAccounts(request)),
+    authenticate: env.TEST_JWKS_URL
+      ? fromJWT({ jwksUrl: env.TEST_JWKS_URL, issuer: TEST_ISSUER, audience: TEST_AUDIENCE })
+      : (request) => (env.TEST_REFUSE_ALL ? null : acceptDeviceAccounts(request)),
+    ...(env.TEST_WORKLOAD_ISSUER && {
+      backendClients: [
+        trustWorkload({
+          issuer: env.TEST_WORKLOAD_ISSUER,
+          audience: TEST_AUDIENCE,
+          claims: { sub: "ci" },
+          as: (token) => ({ userId: `machine:${token.sub}` }),
+        }),
+      ],
+    }),
     // These tests' device clients sign in with Ed25519 keys they never
     // publish: keep accepting them, as an app keeping older clients does.
     deviceAccounts: { classicalKeys: "accept" },

@@ -89,7 +89,9 @@ async function fetchRemoteJwks(jwksUrl: string): Promise<LocalJwksDocument> {
   return withAuthRequestDeadline(async (signal) => {
     let response: Response;
     try {
-      response = await fetchFn(url, { redirect: "error", signal });
+      // "manual", not "error", which workerd refuses: a redirect then comes
+      // back as it is and is refused below, with every other status not ok.
+      response = await fetchFn(url, { redirect: "manual", signal });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new AuthenticationUnavailableError(`Unable to fetch JWKS: ${message}`, {

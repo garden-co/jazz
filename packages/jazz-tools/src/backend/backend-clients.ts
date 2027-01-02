@@ -168,9 +168,11 @@ export function backendClientVerifier(
   }
 
   async function discover(issuer: string): Promise<ReturnType<typeof createRemoteJWKSet>> {
+    // "manual", not "error", which workerd refuses: a redirect then comes back
+    // as it is and is refused below, with every other status not ok.
     const response = await fetcher(
       `${issuer.replace(/\/+$/, "")}/.well-known/openid-configuration`,
-      { redirect: "error", signal: AbortSignal.timeout(10_000) },
+      { redirect: "manual", signal: AbortSignal.timeout(10_000) },
     );
     if (!response.ok) {
       throw new Error(`Jazz: OIDC discovery for ${issuer} failed (${response.status})`);
