@@ -508,7 +508,8 @@ pub fn interrupted(op: &str) -> Option<Interrupted> {
         | "completeRemovals"
         // Asked again, a discarded write reads as one already sent.
         | "discardWaitingWrite"
-        // It empties the queue it answers with.
+        // It empties the queue it answers with. The TypeScript package's own:
+        // other hosts ask for `reports`, which no interruption ends.
         | "reportsForListener" => Interrupted::Nothing,
         "approvalCode" | "approve" | "deviceId" | "devices" | "keysCompact" | "keysDeliver"
         | "keysRecoverRotation" | "keysRotate" | "membersDelivered" | "mergeResolutionMetrics"
@@ -3693,6 +3694,32 @@ mod tests {
         }
         assert_eq!(interrupted("keysRotate"), Some(Interrupted::Wait));
         assert_eq!(interrupted("noSuchCall"), None);
+    }
+
+    /// Contract: an operation that takes no turn does nothing either once
+    /// its caller stopped waiting before it began. Alice's host has a report
+    /// waiting when it withdraws the call that empties the queue; the report
+    /// is still there for her next one. Lower-level, as what such a call did
+    /// shows at once in the runtime's own queue.
+    ///
+    /// ```text
+    /// report ──► withdrawn call ──► nothing taken ──► next call ──► report
+    /// ```
+    #[test]
+    fn a_withdrawn_operation_that_takes_no_turn_does_nothing() {
+        let runtime = native_runtime_with_catalogue(true);
+        runtime.client.shared.report(Report::SkippedRecord {
+            document: "device".into(),
+            reason: "invalid".into(),
+        });
+        let withdrawn = run(runtime.call_if("reportsForListener".into(), Value::Null, || false));
+        assert!(
+            matches!(&withdrawn, Err(message) if message.starts_with("interrupted")),
+            "the withdrawn call ran: {withdrawn:?}"
+        );
+        let next = run(runtime.call("reportsForListener".into(), Value::Null)).unwrap();
+        assert_eq!(next["queued"].as_array().unwrap().len(), 1);
+        runtime.stop();
     }
 
     /// A retry already due is never published as a deadline: the host

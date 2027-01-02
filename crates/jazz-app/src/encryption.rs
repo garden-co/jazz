@@ -632,6 +632,7 @@ impl Encryption {
     /// ends: the operation goes on, and may still take effect. One whose
     /// result can't be had again (`answer`, `challenge`, `completeRemovals`,
     /// `discardWaitingWrite`) isn't cut short once it has started.
+    /// [`Encryption::take_reports`] is never cut short.
     pub async fn call(&self, op: &str, args: Value) -> Result<Value> {
         // Whether the operation began before its control ended: decided once,
         // by its turn or by the end of the wait, whichever comes first.

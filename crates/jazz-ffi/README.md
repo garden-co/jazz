@@ -542,6 +542,8 @@ operation:
 | `waitUntilReady`                                                 | Ends the wait. Account startup goes on, as it does without a caller.                                                           |
 | Any other                                                        | Ends the wait. Ask again for the result.                                                                                       |
 
+`reports` is never cut short, with or without a limit, because it empties the queue it answers with.
+
 An interrupted operation that goes on makes later ones wait for their turn, and closing waits up to
 30 s for it, then drops it. A limit is timed on the client's thread: while a private store callback
 keeps that thread, a limit ends no call, of any kind, until the callback returns. A cancel still ends
