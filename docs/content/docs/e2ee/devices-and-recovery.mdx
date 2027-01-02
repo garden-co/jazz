@@ -274,6 +274,36 @@ A device can ask to be removed with `devices.requestRemoval()`. Another active d
 account completes the removal when it is next online. An account's only device can't leave. The
 call fails with `no-other-device`.
 
+## Without a connection
+
+Some calls change the account on the server, so they need a connection:
+
+- approving a device: `devices.challenge`, `devices.answer` and `approve`
+- removing one: `devices.remove` and `devices.requestRemoval`
+- registering, restoring and retiring a recovery key
+- `resetAccount`
+
+While the connection is down, these calls don't fail. Each one waits for as long as it takes and
+finishes once the connection is back. Until then, other encryption calls on the same client wait
+behind it, such as `devices.list()` and `keys.rotate(space)`. Reads and writes that use keys the
+device already holds go on.
+
+Your app can stop waiting, but that doesn't cancel the call. While the client stays open, the work
+goes on and takes effect once the connection is back:
+
+- **TypeScript**: race the promise against a timer.
+- **Rust**: wrap the call in `tokio::time::timeout`.
+- **Go**: pass a `ctx` with a deadline. The call returns when it ends, and its result is lost.
+- **Swift and Kotlin**: cancelling the task doesn't end the wait. Start the call in a task of its
+  own, and don't wait for that task where the user needs to carry on.
+
+Before you make a call again, read the list of devices or recovery keys to see whether the first
+one took effect.
+
+`answer` returns its code only once. If your app stops waiting for `answer` and drops the result,
+the code is lost: a second call fails with `approval-answered`. Keep the promise or task, and show
+the code when it arrives.
+
 ## Sign out
 
 Signing out of a browser keeps the saved keys, so the next sign-in there can read at once. On a
