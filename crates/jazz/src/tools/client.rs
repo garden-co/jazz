@@ -3815,8 +3815,15 @@ impl<'a> Decoder<'a> {
         let encryption = self
             .shared
             .encryption_entry(history::history_source_table(&query.table).unwrap_or(&query.table));
+        // A backend of an app that declares encryption has no encryption
+        // runtime, so no keys: its rows come without their encrypted cells.
+        // One it selects by name is refused before it gets here.
+        let sealed = encryption
+            .filter(|_| query.select.is_none() && self.shared.encryption.is_none())
+            .map(|entry| &entry.columns);
         let mut fields: Vec<_> = projected(query, table_schema, encryption)
             .into_iter()
+            .filter(|name| !sealed.is_some_and(|columns| columns.contains_key(name)))
             .map(|name| {
                 let ty = column_type(table_schema, &name);
                 (name, ty)
@@ -4623,5 +4630,147 @@ mod tests {
                 assert!(started.load(std::sync::atomic::Ordering::SeqCst) >= 2);
             })
             .await;
+    }
+
+    /// Reads whose hooks leave cells out of their rows. Lower-level, as no
+    /// public client can lose the cell of a plain column.
+    #[cfg(feature = "e2ee-client")]
+    mod rows_without_cells {
+        use super::*;
+        use crate::e2ee::{
+            E2eeDeclarations, E2eeHooks, EncryptedColumn, EncryptionSettings, OpenOutcome,
+            PlainType, QueryPlan, ReadSite, SealError, StreamSealer, StreamTarget, WriteCells,
+        };
+
+        /// Hooks that leave the cells `1` names out of every row.
+        struct Without(E2eeDeclarations, &'static [&'static str]);
+
+        impl E2eeHooks for Without {
+            fn declarations(&self) -> &E2eeDeclarations {
+                &self.0
+            }
+            fn seal_write(&self, _: &mut WriteCells<'_>) -> std::result::Result<(), SealError> {
+                Ok(())
+            }
+            fn open_rows(
+                &self,
+                _: &ReadSite<'_>,
+                rows: &mut Vec<CurrentRow>,
+            ) -> std::result::Result<OpenOutcome, CoreError> {
+                for row in rows.iter_mut() {
+                    self.1.iter().for_each(|name| row.remove_cell(name));
+                }
+                Ok(OpenOutcome::default())
+            }
+            fn plan_query(&self, _: &Query) -> std::result::Result<QueryPlan, CoreError> {
+                Ok(QueryPlan::Plain)
+            }
+            fn seal_stream(
+                &self,
+                _: &StreamTarget<'_>,
+            ) -> std::result::Result<Box<dyn StreamSealer>, SealError> {
+                unreachable!("nothing streams")
+            }
+        }
+
+        struct Runtime;
+
+        impl EncryptionRuntime for Runtime {
+            fn after_tick(&self) {}
+            fn begin_streaming_upload<'a>(
+                &self,
+                begin: &'a mut dyn FnMut() -> futures::future::LocalBoxFuture<
+                    'a,
+                    Result<crate::db::StreamingValueUpload>,
+                >,
+                _ended: futures::future::LocalBoxFuture<'a, ()>,
+            ) -> futures::future::LocalBoxFuture<'a, Result<crate::db::StreamingValueUpload>>
+            {
+                begin()
+            }
+            fn link_changed(&self, _: bool) {}
+            fn stop(&self) {}
+        }
+
+        /// What a client reads of one note with an encrypted `title` and a
+        /// plain `label`, when its hooks leave out `missing`: the fields'
+        /// names. A `device` has an encryption runtime, a backend has none.
+        async fn fields(device: bool, missing: &'static [&'static str]) -> Result<Vec<String>> {
+            let schema = SchemaBuilder::new()
+                .table(
+                    TableSchema::builder("notes")
+                        .column("title", ColumnType::Bytea)
+                        .column("label", ColumnType::Text),
+                )
+                .build();
+            let mut context = AppContext::test(schema);
+            context.admin_secret = Some("admin-secret".to_owned());
+            let title = EncryptedColumn {
+                plain: PlainType {
+                    column_type: ColumnType::Text,
+                    nullable: false,
+                    default: None,
+                },
+                sealed_type: None,
+                merge: None,
+            };
+            let declarations = E2eeDeclarations {
+                app_id: context.app_id,
+                environment: "test".to_owned(),
+                settings: EncryptionSettings::default(),
+                tables: BTreeMap::from([(
+                    "notes".to_owned(),
+                    EncryptionEntry {
+                        space: "id".to_owned(),
+                        scope: "notes".to_owned(),
+                        columns: BTreeMap::from([("title".to_owned(), title)]),
+                        equality: Vec::new(),
+                    },
+                )]),
+            };
+            let encryption = ClientEncryption {
+                hooks: Rc::new(Without(declarations, missing)),
+                start: device.then(|| -> StartEncryption {
+                    Box::new(|_, _| Rc::new(Runtime) as Rc<dyn EncryptionRuntime>)
+                }),
+                add_creator_as_member: false,
+            };
+            let client = JazzClient::connect_with(context, None, None, Some(encryption)).await?;
+            client.insert(
+                "notes",
+                HashMap::from([
+                    ("title".to_owned(), Value::Bytea(b"sealed".to_vec())),
+                    ("label".to_owned(), Value::Text("plain".to_owned())),
+                ]),
+            )?;
+            let rows = client
+                .query(Query::from("notes"), ReadTier::LocalOnly)
+                .await?;
+            assert_eq!(rows.len(), 1);
+            Ok(rows[0].fields.iter().map(|f| f.name.clone()).collect())
+        }
+
+        /// Contract: a backend, which holds no keys, reads a row without its
+        /// encrypted column. Any other cell that is not there fails the
+        /// read: the backend's of a plain column, and a device's of the
+        /// encrypted column.
+        #[tokio::test]
+        async fn only_a_backend_reads_a_row_without_its_encrypted_cell() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    assert_eq!(fields(false, &["title"]).await.unwrap(), ["label"]);
+                    for (device, missing, named) in [
+                        (false, &["title", "label"] as &'static [_], "label"),
+                        (true, &["title"], "title"),
+                    ] {
+                        let error = fields(device, missing).await.unwrap_err().to_string();
+                        assert!(
+                            error.ends_with(&format!("row is missing projected field {named}")),
+                            "{error}"
+                        );
+                    }
+                })
+                .await;
+        }
     }
 }

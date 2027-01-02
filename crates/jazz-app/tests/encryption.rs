@@ -736,6 +736,158 @@ async fn a_backend_relays_and_serves_but_cannot_write_an_encrypted_column() {
     app.stop().await;
 }
 
+/// Contract: a backend reads a table that has an encrypted column without
+/// naming columns. Its rows come back without that column and its equality
+/// token, as TypeScript's do, whether it reads all of them, filters, pages,
+/// includes a plain table or subscribes. What a backend can't have is
+/// refused by name: the encrypted column or its token selected, and the
+/// table's rows nested in another's.
+///
+/// ```text
+/// alice ──encrypted tasks──► server ──► backend (keyless)
+///                                        ├ reads tasks: projectId, label ✓
+///                                        ├ subscribes, sees alice's next one ✓
+///                                        ├ selects title ✗
+///                                        └ reads projects with their tasks ✗
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backend_reads_an_encrypted_table_without_its_encrypted_column() {
+    use jazz_app_support::jazz::query::{ArraySubquery, OrderDirection, col, eq, lit};
+    use jazz_app_support::jazz::tools::{QueryResultField, SubscriptionStreamItem};
+
+    async fn labelled(alice: &Jazz, project: &str, label: &str) {
+        let cells = HashMap::from([
+            ("projectId".to_owned(), uuid(project)),
+            ("title".to_owned(), text("PLAINTEXT-ONLY-ALICE-KNOWS")),
+            ("label".to_owned(), text(label)),
+        ]);
+        alice
+            .with_client(move |client| async move {
+                let (_, _, written) = jazz_app_support::with_key_wait(&client, || {
+                    client.insert("tasks", cells.clone())
+                })
+                .await?;
+                client
+                    .wait_for_transaction(
+                        written.unwrap(),
+                        jazz_app_support::DurabilityTier::GlobalServer,
+                    )
+                    .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    let task = |project: &str, label: &str| {
+        [("projectId", uuid(project)), ("label", text(label))].map(|(name, value)| {
+            QueryResultField {
+                name: name.to_owned(),
+                value,
+            }
+        })
+    };
+
+    let app = App::start().await;
+    let alice = app.device().await;
+    ready(&alice).await;
+    let (plans, other) = (
+        make_project(&alice, "plans").await,
+        make_project(&alice, "other").await,
+    );
+    labelled(&alice, &plans, "a").await;
+    labelled(&alice, &plans, "b").await;
+    labelled(&alice, &other, "c").await;
+
+    let read = async |query: Query| {
+        app.backend
+            .with_client(
+                move |client| async move { Ok(client.query(query, ReadTier::Remote).await?) },
+            )
+            .await
+    };
+    let tasks = || Query::from("tasks").order_by("label", OrderDirection::Asc);
+    let of_plans = || {
+        let project = jazz_app_support::jazz::records::Value::Uuid(plans.parse().unwrap());
+        tasks().filter(eq(col("projectId"), lit(project)))
+    };
+    for (query, expected) in [
+        (
+            tasks(),
+            vec![task(&plans, "a"), task(&plans, "b"), task(&other, "c")],
+        ),
+        (of_plans(), vec![task(&plans, "a"), task(&plans, "b")]),
+        (tasks().limit(1), vec![task(&plans, "a")]),
+        (tasks().limit(1).offset(2), vec![task(&other, "c")]),
+    ] {
+        let shown = format!("{query:?}");
+        let rows = read(query).await.unwrap();
+        let fields: Vec<_> = rows.iter().map(|row| row.fields.as_slice()).collect();
+        assert_eq!(fields, expected, "{shown}");
+    }
+    // `project` is empty, as this backend acts as a user who is not in
+    // alice's project (the C ABI's test reads one).
+    let project = ArraySubquery::new("project", "projects", "id", "tasks.projectId");
+    let rows = read(tasks().limit(1).array_subquery(project))
+        .await
+        .unwrap();
+    let names: Vec<_> = rows[0].fields.iter().map(|field| &*field.name).collect();
+    assert_eq!(names, ["projectId", "label", "project"]);
+
+    // What it can't have is refused, naming the pattern.
+    let nested = ArraySubquery::new("tasks", "tasks", "projectId", "projects.id");
+    for (query, named) in [
+        (
+            Query::from("tasks").select(["title"]),
+            "an encrypted column selected",
+        ),
+        (
+            Query::from("tasks").select(["__e2ee_eq_title"]),
+            "__e2ee_eq_title",
+        ),
+        (
+            Query::from("projects").array_subquery(nested),
+            "encrypted table `tasks`",
+        ),
+    ] {
+        let error = read(query).await.expect_err("a refused read").to_string();
+        assert!(error.contains(named), "{error}");
+    }
+
+    // Live: the rows there are, then the next one alice adds.
+    let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    app.backend
+        .with_client(move |client| async move {
+            let mut live = client.subscribe(tasks()).await?;
+            tokio::task::spawn_local(async move {
+                while let Some(item) = live.next().await {
+                    let SubscriptionStreamItem::Delta(delta) = item else {
+                        panic!("the subscription was refused: {item:?}");
+                    };
+                    for added in delta.added {
+                        let _ = sent.send(added.row.fields);
+                    }
+                }
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(30), seen.recv())
+            .await
+            .expect("the live query delivers")
+            .expect("the live query goes on")
+    };
+    for expected in [task(&plans, "a"), task(&plans, "b"), task(&other, "c")] {
+        assert_eq!(next().await, expected);
+    }
+    labelled(&alice, &other, "d").await;
+    assert_eq!(next().await, task(&other, "d"));
+
+    alice.shutdown().await.unwrap();
+    app.stop().await;
+}
+
 /// Contract: a device app opens an app that declares encryption only with a
 /// private store it supplies; without one, opening fails with an error naming
 /// the option. No store ships.
