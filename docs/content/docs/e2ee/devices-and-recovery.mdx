@@ -39,12 +39,21 @@ match.
   ../examples/docs/e2ee-ts/src/devices.ts#e2ee-approve-device-ts
 </include>
 
+Let the user pick the device from those that `devices.list()` shows as `"waiting"`.
 `confirmMatchingCodes` is your own prompt. Show the code on the trusted device and ask the user
-whether the new device shows the same one. A wrong code approves nothing. The new device learns of
-a challenge within about 30 seconds.
+whether the new device shows the same one. Close the prompt when `signal` aborts. A wrong code
+approves nothing.
 
-The native clients have the same calls on their encryption handle: `devices`, `challenge`,
-`answer`, `approvalCode`, `approve` and `removeDevice`.
+The new device learns of a challenge within about 30 seconds. Until it has answered,
+`session.code()` returns `null`, so the sample keeps asking. Abort `signal` only to give up on the
+approval. Calling `approveWaitingDevice` again makes a new challenge, and a device that has already
+answered one answers no other.
+
+The Swift, Kotlin and Go clients have the same calls on their encryption handle: `devices`,
+`challenge`, `answer`, `approvalCode`, `approve` and `removeDevice`, with a capital first letter in
+Go. Rust makes them by name, such as `call("approvalCode", …)`, and its name for `removeDevice` is
+`remove`. In all four, `requestRemoval`, `recoveryList`, `recoveryRetire` and `resetAccount` go
+through `call` too.
 
 ## Set up recovery
 
@@ -66,7 +75,8 @@ On a new device, the user signs in and recovers with the passkey or the phrase:
   ../examples/docs/e2ee-ts/src/devices.ts#e2ee-recovery-restore-ts
 </include>
 
-Outside the browser, use a phrase:
+Outside the browser, use a phrase. Show it until the user has saved it, and only then register it.
+If registering fails, the user keeps the phrase and you can register the same one again:
 
 <include cwd lang="ts">
   ../examples/docs/e2ee-ts/src/devices.ts#e2ee-recovery-phrase-ts
@@ -273,6 +283,50 @@ account's secret can sign in again:
 A device can ask to be removed with `devices.requestRemoval()`. Another active device of the
 account completes the removal when it is next online. An account's only device can't leave. The
 call fails with `no-other-device`.
+
+## Without a connection
+
+These calls change the account on the server:
+
+- `devices.challenge`, `devices.answer`, and `approve` on the session that `challenge` returns
+- `devices.remove` and `devices.requestRemoval`
+- `recovery.enable`, `register`, `restore`, `restoreFromPasskey` and `retire`
+- `resetAccount`
+
+These are the TypeScript names. See [Approve a device](/docs/e2ee/devices-and-recovery#approve-a-device)
+and [Set up recovery](/docs/e2ee/devices-and-recovery#set-up-recovery) for the native ones.
+
+While the connection is down, these calls can wait, however long that takes, then finish or fail
+once it's back. Some fail at once. Other encryption calls on the same client, such as
+`devices.list()`, wait behind them. Local reads and writes in spaces whose keys the device holds go
+on.
+
+**Treat a lost device as removed only once `devices.remove` has resolved.** Show it as pending
+until then. If the app closes first, check the device list when it's next online, and remove the
+device again if it's still there. Ending its session doesn't need to wait, so do that at once: see
+the steps under [Remove a device](/docs/e2ee/devices-and-recovery#remove-a-device).
+
+Some results come only once. Keep the promise or task, and show the result when it comes:
+
+- `answer` returns the code. In Go, give `Answer` a context that stays alive.
+- `recovery.enable` may return a phrase. If you drop it, the recovery key can be registered while
+  the only copy of its phrase is lost. If your app makes the phrase with `recovery.create()`, show
+  or save it before you call `register`.
+
+Your app can stop waiting, but a call that has started goes on:
+
+- **TypeScript and Rust**: a timer or `tokio::time::timeout` ends only the wait.
+- **Go**: a deadline on `ctx` ends the wait and drops the late result.
+- **Swift and Kotlin**: cancelling the task doesn't end the wait. Start the call in a task of its
+  own, in Kotlin outside the scope you cancel.
+
+Before you make a call again:
+
+- **Removal**: read the device list once you're online.
+- **Challenge**: don't challenge the same device again, because that replaces the first challenge.
+  Keep the session and call `session.code()` again.
+- **Recovery key**: `recovery.list()` shows what this device last knew, so a missing key doesn't
+  prove that registration failed. You can register the same phrase again.
 
 ## Sign out
 

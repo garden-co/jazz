@@ -9,16 +9,26 @@ export function answerChallenges(db: Db, show: (code: string) => void) {
   });
 }
 
-// On a trusted device. Call it again after the new device answers if it returns "waiting".
+// On a trusted device, for a waiting device the user picked from `devices.list()`.
 export async function approveWaitingDevice(
   db: Db,
-  confirmMatchingCodes: (code: string) => Promise<boolean>,
+  deviceId: string,
+  confirmMatchingCodes: (code: string, signal: AbortSignal) => Promise<boolean>,
+  signal: AbortSignal,
 ) {
-  const waiting = (await db.encryption.devices.list()).filter((d) => d.status === "waiting");
-  const session = await db.encryption.devices.challenge(waiting[0].id);
-  const code = await session.code();
-  if (code === null) return "waiting";
-  if (await confirmMatchingCodes(code)) await session.approve(code);
+  signal.throwIfAborted();
+  const session = await db.encryption.devices.challenge(deviceId); // only once
+  signal.throwIfAborted();
+  let code = await session.code();
+  while (code === null) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    signal.throwIfAborted();
+    code = await session.code();
+  }
+  signal.throwIfAborted();
+  const confirmed = await confirmMatchingCodes(code, signal);
+  signal.throwIfAborted();
+  if (confirmed) await session.approve(code);
 }
 // #endregion e2ee-approve-device-ts
 
@@ -41,10 +51,13 @@ export async function restoreAccount(db: Db, phrase?: string) {
 // #endregion e2ee-recovery-restore-ts
 
 // #region e2ee-recovery-phrase-ts
-export async function registerRecoveryPhrase(db: Db) {
-  const phrase = db.encryption.recovery.create(); // keep it; registers nothing
+export async function registerRecoveryPhrase(
+  db: Db,
+  showUntilSaved: (phrase: string) => Promise<void>,
+) {
+  const phrase = db.encryption.recovery.create(); // registers nothing
+  await showUntilSaved(phrase); // rejects if the user closes it without saving
   await db.encryption.recovery.register(phrase); // on an approved device
-  return phrase;
 }
 
 // After losing every device, on a new one:
